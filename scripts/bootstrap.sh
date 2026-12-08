@@ -84,6 +84,11 @@ net.ipv4.tcp_congestion_control=bbr
 net.core.rmem_max=4194304
 net.core.wmem_max=4194304
 EOF
+if [ "$SATMUX_PORT" -lt 1024 ]; then
+  # A port below 1024 (for example 443): let the unprivileged satmux user bind it.
+  echo "net.ipv4.ip_unprivileged_port_start=$SATMUX_PORT" >> /etc/sysctl.d/99-satmux.conf
+  sysctl -q -w "net.ipv4.ip_unprivileged_port_start=$SATMUX_PORT"
+fi
 if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control; then
   sysctl -q -p /etc/sysctl.d/99-satmux.conf
   if [ "$(sysctl -n net.ipv4.tcp_congestion_control)" = bbr ]; then

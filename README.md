@@ -84,7 +84,9 @@ satmux client  ==== 12 TCP carriers to :8444 ==================>  satmux server 
 - **PSK install** (`scripts/configure-server.sh`) runs over SSH. The PSK goes through stdin only.
 - **Client** (`scripts/satmux-client.py`) starts the upstream client without changes. If a full-tunnel
   VPN owns the default route, the client sends the carriers through the physical interface (for
-  example `en0`), like `curl --interface en0`. Other traffic stays in the VPN.
+  example `en0`), like `curl --interface en0`. Other traffic stays in the VPN. The client also
+  replaces each idle carrier after 4 MB or 5 minutes (`--rotate-mb`, `--rotate-min`), because carriers
+  became slow after long use on flight 3. This fix is not proven yet.
 - **`satmuxctl`** connects these steps. It uses Python 3.9+ and the standard library only.
 
 ## Requirements
@@ -104,6 +106,7 @@ satmux client  ==== 12 TCP carriers to :8444 ==================>  satmux server 
 ./satmuxctl up --region ap-southeast-2 # an explicit Region (no detection)
 ./satmuxctl up --bundle micro_3_0      # 1 GB RAM instead of 512 MB
 ./satmuxctl up --ttl 16h               # the cloud schedule deletes the relay after 16 hours
+./satmuxctl up --port 443              # carriers on port 443, like web traffic (default 8444)
 ./satmuxctl up --system-proxy          # also change the macOS proxy settings (opt-in)
 ```
 

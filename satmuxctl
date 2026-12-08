@@ -51,6 +51,8 @@ DEFAULT_BUNDLE = "nano_3_0"
 DEFAULT_PORT = 8444
 DEFAULT_CARRIERS = 12
 DEFAULT_TTL = "24h"
+DEFAULT_ROTATE_MB = 4.0
+DEFAULT_ROTATE_MIN = 5.0
 GH_SOCK = "/tmp/satmux-gh-tls.sock"
 IP_BOUND_IF = 25  # Darwin <netinet/in.h>
 TUNNEL_PREFIXES = ("utun", "ipsec", "ppp", "tun", "tap", "wg", "gif", "zt", "tailscale")
@@ -885,6 +887,11 @@ def client_carriers() -> Optional[str]:
     return found[-1] if found else None
 
 
+def client_rotations() -> int:
+    p = sp("client.log")
+    return p.read_text(errors="replace").count("rotated carrier") if p.exists() else 0
+
+
 def start_client(s: dict, psk: str, wait: float = 90.0) -> None:
     ensure_upstream(s["satmux_ref"])
     pid = client_pid()
@@ -902,6 +909,7 @@ def start_client(s: dict, psk: str, wait: float = 90.0) -> None:
            "--host", s["public_ip"], "--port", str(s["port"])]
     if iface:
         cmd += ["--bind-interface", iface]
+    cmd += ["--rotate-mb", f"{float(s.get('rotate_mb', DEFAULT_ROTATE_MB)):g}", "--rotate-min", f"{float(s.get('rotate_min', DEFAULT_ROTATE_MIN)):g}"]
     cmd += ["--", "--carriers", str(s["carriers"]), "--socks-port", str(ports[0]),
             "--http-port", str(ports[1]), "--fast-port", str(ports[2])]
     log_path = sp("client.log")
@@ -1067,6 +1075,7 @@ def new_session(a) -> dict:
         "expires_at": iso(now + timedelta(hours=ttl_h)), "allowed_cidrs": allowed, "ssh_cidrs": ssh_cidrs,
         "bind_interface": iface, "system_proxy": False, "phase": "new", "socks_port": a.socks_port,
         "http_port": a.http_port, "fast_port": a.fast_port, "ttl_cleanup": not a.no_ttl_cleanup,
+        "rotate_mb": a.rotate_mb, "rotate_min": a.rotate_min,
         "selection": {"reason": reason, **details},
         "price": {"monthly_usd": float(bundle["price"]), "transfer_gb_per_month": bundle["transferPerMonthInGb"]},
     }
@@ -1135,7 +1144,7 @@ def print_summary(s: dict) -> None:
 satmux relay ready
   relay      {s['public_ip']}:{s['port']}  ({s['region']}, {s['bundle_id']}, {s['name']})
   expires    {s['expires_at']} (in {fmt_td(left)}){'; the cloud schedule deletes the instance then' if s.get('ttl_cleanup', True) else ''}
-  carriers   {s['carriers']} through {s.get('bind_interface') or 'the default route'}
+  carriers   {s['carriers']} through {s.get('bind_interface') or 'the default route'}; idle carriers renew after {float(s.get('rotate_mb', DEFAULT_ROTATE_MB)):g} MB or {float(s.get('rotate_min', DEFAULT_ROTATE_MIN)):g} min
   local      SOCKS5 127.0.0.1:{s['socks_port']} | HTTP CONNECT 127.0.0.1:{s['http_port']} | ground fetch 127.0.0.1:{s['fast_port']}
   system     macOS proxy {'ON (./satmuxctl proxy off to undo)' if s.get('system_proxy') else 'off (opt-in: ./satmuxctl proxy on)'}
 
@@ -1291,6 +1300,8 @@ def cmd_status(a) -> None:
         ("client", f"running, pid {pid}, carriers {client_carriers() or '?'} (log: .state/client.log)"
                    if pid else "NOT running ('./satmuxctl client start')"),
         ("carriers via", s.get("bind_interface") or "default route"),
+        ("rotation", f"idle carriers renew after {float(s.get('rotate_mb', DEFAULT_ROTATE_MB)):g} MB or {float(s.get('rotate_min', DEFAULT_ROTATE_MIN)):g} min; "
+                     f"{client_rotations()} rotations in .state/client.log"),
         ("system proxy", "ON" if s.get("system_proxy") else "off"),
     ]
     for k, v in rows:
@@ -1597,6 +1608,10 @@ def cmd_client(a) -> None:
     if a.bind_interface:
         s["bind_interface"] = resolve_bind_interface(a.bind_interface)
         save_session(s)
+    for key in ("rotate_mb", "rotate_min"):
+        if getattr(a, key, None) is not None:
+            s[key] = getattr(a, key)
+            save_session(s)
     start_client(s, read_psk())
 
 
@@ -1750,7 +1765,7 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--bundle", help=f"Lightsail bundle (default {DEFAULT_BUNDLE}; mapped to the regional ID)")
     up.add_argument("--blueprint", help="Lightsail blueprint (default: newest active Ubuntu LTS)")
     up.add_argument("--ttl", default=DEFAULT_TTL, help="session length, for example 16h or 90m (default 24h)")
-    up.add_argument("--port", type=int, default=DEFAULT_PORT, help="satmux port (default 8444)")
+    up.add_argument("--port", type=int, default=DEFAULT_PORT, help="satmux port (default 8444; 443 is also allowed)")
     up.add_argument("--carriers", type=int, default=DEFAULT_CARRIERS, help="carrier connections (default 12)")
     up.add_argument("--ref", default=DEFAULT_REF, help="pinned upstream commit (40-character SHA)")
     up.add_argument("--allowed-cidr", action="append", help="IPv4 CIDR for the satmux port (repeat; default 0.0.0.0/0)")
@@ -1761,6 +1776,10 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--rounds", type=int, default=6, help="auto Region: benchmark rounds (default 6)")
     up.add_argument("--no-ttl-cleanup", action="store_true", help="do not create the cloud-side TTL schedule")
     up.add_argument("--download-gb", type=float, default=25.0, help="expected download for the cost estimate")
+    up.add_argument("--rotate-mb", type=float, default=DEFAULT_ROTATE_MB,
+                    help="replace an idle carrier after it carries this many MB (default 4; 0 = never)")
+    up.add_argument("--rotate-min", type=float, default=DEFAULT_ROTATE_MIN,
+                    help="replace an idle carrier after this many minutes (default 5; 0 = never)")
     up.add_argument("--socks-port", type=int, default=1080)
     up.add_argument("--http-port", type=int, default=8080)
     up.add_argument("--fast-port", type=int, default=8081)
@@ -1803,6 +1822,8 @@ def build_parser() -> argparse.ArgumentParser:
     cl = sub.add_parser("client", help="manage only the local client")
     cl.add_argument("action", choices=["start", "stop", "restart", "status"])
     cl.add_argument("--bind-interface", help="re-detect (auto), none, or an interface name")
+    cl.add_argument("--rotate-mb", type=float, help="replace an idle carrier after this many MB (0 = never)")
+    cl.add_argument("--rotate-min", type=float, help="replace an idle carrier after this many minutes (0 = never)")
     cl.set_defaults(func=cmd_client)
 
     px = sub.add_parser("proxy", help="macOS system proxy + git/gh integration (upstream satmux-macos)")

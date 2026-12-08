@@ -37,13 +37,13 @@ variable "blueprint_id" {
 }
 
 variable "satmux_port" {
-  description = "TCP port for satmux carrier connections."
+  description = "TCP port for satmux carrier connections. 443 is allowed: bootstrap.sh then lets the unprivileged satmux user bind it."
   type        = number
   default     = 8444
 
   validation {
-    condition     = var.satmux_port >= 1024 && var.satmux_port <= 65535
-    error_message = "The satmux_port value must be in the range 1024-65535."
+    condition     = var.satmux_port == 443 || (var.satmux_port >= 1024 && var.satmux_port <= 65535)
+    error_message = "The satmux_port value must be 443 or in the range 1024-65535."
   }
 }
 
