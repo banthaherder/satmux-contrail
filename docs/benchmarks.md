@@ -36,16 +36,17 @@ Time to load the 6 sites at the same time, in the sequence of the runs (median o
 | 2 | upstream `bin/satmux-bench` | not measured | 2.54 s | not measured | 1.32 s (1.9 times) | 0 |
 | 3 | `--quick`, 1 round | 709 ms | 2.33 s | 3.57 s (0.7 times) | 1.66 s (1.4 times) | 0 |
 | 4 | `--quick`, 2 rounds (screenshot) | 947 ms | 2.80 s | 2.27 s (1.2 times) | 1.36 s (2.1 times) | 0 |
+| 5 | `--quick`, 5 rounds | 744 ms | 2.34 s | 2.41 s (1.0 times) | 1.35 s (1.7 times) | 0 |
 
-The four runs were in 27 minutes.
+The five runs were in 43 minutes.
 
 What the results show:
 
-- Ground fetch was faster than direct in all four runs, 1.3 to 2.1 times. The relay does DNS, TCP,
+- Ground fetch was faster than direct in all five runs, 1.3 to 2.1 times. The relay does DNS, TCP,
   TLS and HTTP on the ground, so each request needs one satellite round trip. TLS ends on the
   relay, so do not use ground fetch for logins.
 - SOCKS5 keeps TLS end to end, so it is the mode for browsers, apps and logins. Its result changed
-  from run to run, from 0.7 to 1.2 times the direct speed. The laptop still does the TLS handshake
+  from run to run, from 0.7 to 1.2 times the direct speed. In run 5, with 5 rounds, it was 1.0 times. The laptop still does the TLS handshake
   with each site across the satellite. Thus a new connection needs about two satellite round trips,
   the same as direct.
 - No request failed in any mode. The cabin proxy on this flight did not drop connections, so the
@@ -55,64 +56,88 @@ What the results show:
 
 ### Full benchmark
 
-`satmuxctl benchmark` sends one request at a time: 4 targets, 4 modes and 2 rounds. Each
-value is the median of 8 requests:
+`satmuxctl benchmark` sends one request at a time: 5 targets, 4 modes and 2 rounds. The
+download is a 1.95 MB `.tar.gz` file, so zlib cannot make it smaller.
+
+Small requests (GitHub API, PyPI JSON, Hacker News, Cloudflare trace). Each value is the median of
+8 requests:
 
 | Mode | TLS | Success | Median TTFB | Median total | Against direct |
 |---|---|---|---|---|---|
-| Direct | end to end | 8/8 | 1.76 s | 1.77 s | 1.0 times |
-| SOCKS5 | end to end | 8/8 | 2.11 s | 2.26 s | 0.8 times |
-| HTTP CONNECT | end to end | 8/8 | 2.08 s | 2.14 s | 0.8 times |
-| Ground fetch | ends on the relay | 8/8 | 0.78 s | 0.79 s | 2.2 times |
+| Direct | end to end | 8/8 | 2.14 s | 2.36 s | 1.0 times |
+| SOCKS5 | end to end | 8/8 | 2.08 s | 2.36 s | 1.0 times |
+| HTTP CONNECT | end to end | 8/8 | 1.94 s | 2.27 s | 1.0 times |
+| Ground fetch | ends on the relay | 8/8 | 0.77 s | 0.77 s | 3.0 times |
 
 Median total time for each target, in seconds:
 
 | Target | Direct | SOCKS5 | HTTP CONNECT | Ground fetch |
 |---|---|---|---|---|
-| GitHub API | 1.70 | 2.58 | 3.16 | 0.84 |
-| PyPI JSON | 1.65 | 1.52 | 1.57 | 0.77 |
-| Hacker News | 2.52 | 2.71 | 2.10 | 1.40 |
-| Cloudflare trace | 1.84 | 1.90 | 2.53 | 0.74 |
+| GitHub API | 2.96 | 3.56 | 2.53 | 0.72 |
+| PyPI JSON | 1.88 | 2.13 | 3.71 | 0.98 |
+| Hacker News | 2.36 | 2.16 | 2.27 | 1.42 |
+| Cloudflare trace | 2.71 | 2.51 | 1.41 | 0.72 |
+| 2 MB download | 4.52 | 10.30 | 12.10 | 6.56 |
 
-This run also had a 2 MB download. Its test file was compressible, so it did not measure the link,
-and it is not in these tables. The tool now uses a `.tar.gz` file.
+Download speed of the 1.95 MB file, in Mbit/s:
+
+| Round | Direct | SOCKS5 | HTTP CONNECT | Ground fetch |
+|---|---|---|---|---|
+| 1 | 4.3 | 2.6 | 1.9 | 10.8 |
+| 2 | 2.9 | 1.1 | 1.0 | 1.3 |
+
+Results:
+
+- Small requests: ground fetch was 3.0 times faster than direct (median 0.77 s against
+  2.36 s). SOCKS5 and HTTP CONNECT were about the same as direct.
+- Large download: satmux did not make it faster in a stable way. SOCKS5 and HTTP CONNECT were
+  slower than direct in both rounds. Ground fetch was the fastest mode in round 1 and slow in round 2.
+- All modes were slower in round 2. The link changes during a flight, so use more rounds.
 
 <details>
-<summary>All 32 requests</summary>
+<summary>All 40 requests</summary>
 
 ```text
-round 1 GitHub API        direct     1.54s ttfb  1.53s       5 KB
-round 1 GitHub API        socks5     2.56s ttfb  2.56s       5 KB
-round 1 GitHub API        connect    3.65s ttfb  3.65s       5 KB
-round 1 GitHub API        ground     0.92s ttfb  0.91s       5 KB
-round 1 PyPI JSON         direct     1.61s ttfb  1.49s     119 KB
-round 1 PyPI JSON         socks5     1.51s ttfb  1.39s     119 KB
-round 1 PyPI JSON         connect    1.58s ttfb  1.50s     119 KB
-round 1 PyPI JSON         ground     0.80s ttfb  0.78s     119 KB
-round 1 Hacker News       direct     2.73s ttfb  2.46s      32 KB
-round 1 Hacker News       socks5     3.30s ttfb  3.28s      32 KB
-round 1 Hacker News       connect    2.22s ttfb  2.09s      32 KB
-round 1 Hacker News       ground     1.51s ttfb  1.51s      32 KB
-round 1 Cloudflare trace  direct     1.56s ttfb  1.56s       0 KB
-round 1 Cloudflare trace  socks5     2.39s ttfb  2.37s       0 KB
-round 1 Cloudflare trace  connect    3.00s ttfb  3.00s       0 KB
-round 1 Cloudflare trace  ground     0.78s ttfb  0.78s       0 KB
-round 2 GitHub API        direct     1.86s ttfb  1.86s       5 KB
-round 2 GitHub API        socks5     2.61s ttfb  2.61s       5 KB
-round 2 GitHub API        connect    2.67s ttfb  2.67s       5 KB
-round 2 GitHub API        ground     0.76s ttfb  0.76s       5 KB
-round 2 PyPI JSON         direct     1.68s ttfb  1.66s     119 KB
-round 2 PyPI JSON         socks5     1.53s ttfb  1.50s     119 KB
-round 2 PyPI JSON         connect    1.57s ttfb  1.53s     119 KB
-round 2 PyPI JSON         ground     0.74s ttfb  0.72s     119 KB
-round 2 Hacker News       direct     2.30s ttfb  2.06s      32 KB
-round 2 Hacker News       socks5     2.13s ttfb  1.84s      32 KB
-round 2 Hacker News       connect    1.98s ttfb  1.83s      32 KB
-round 2 Hacker News       ground     1.30s ttfb  1.30s      32 KB
-round 2 Cloudflare trace  direct     2.11s ttfb  2.11s       0 KB
-round 2 Cloudflare trace  socks5     1.41s ttfb  1.41s       0 KB
-round 2 Cloudflare trace  connect    2.06s ttfb  2.06s       0 KB
+round 1 GitHub API        direct     4.13s ttfb  4.13s       5 KB
+round 1 GitHub API        socks5     4.71s ttfb  4.71s       5 KB
+round 1 GitHub API        connect    2.75s ttfb  2.75s       5 KB
+round 1 GitHub API        ground     0.70s ttfb  0.70s       5 KB
+round 1 PyPI JSON         direct     1.54s ttfb  1.46s     119 KB
+round 1 PyPI JSON         socks5     1.42s ttfb  1.39s     119 KB
+round 1 PyPI JSON         connect    1.57s ttfb  1.47s     119 KB
+round 1 PyPI JSON         ground     0.81s ttfb  0.80s     119 KB
+round 1 Hacker News       direct     2.29s ttfb  2.04s      31 KB
+round 1 Hacker News       socks5     2.02s ttfb  1.85s      31 KB
+round 1 Hacker News       connect    2.23s ttfb  1.94s      31 KB
+round 1 Hacker News       ground     1.42s ttfb  1.42s      31 KB
+round 1 Cloudflare trace  direct     2.54s ttfb  2.54s       0 KB
+round 1 Cloudflare trace  socks5     2.05s ttfb  2.05s       0 KB
+round 1 Cloudflare trace  connect    1.40s ttfb  1.40s       0 KB
+round 1 Cloudflare trace  ground     0.74s ttfb  0.74s       0 KB
+round 1 2 MB download     direct     3.63s ttfb  3.12s    1905 KB
+round 1 2 MB download     socks5     5.89s ttfb  5.12s    1905 KB
+round 1 2 MB download     connect    8.28s ttfb  7.80s    1905 KB
+round 1 2 MB download     ground     1.44s ttfb  0.79s    1905 KB
+round 2 GitHub API        direct     1.79s ttfb  1.79s       5 KB
+round 2 GitHub API        socks5     2.41s ttfb  2.41s       5 KB
+round 2 GitHub API        connect    2.31s ttfb  2.31s       5 KB
+round 2 GitHub API        ground     0.74s ttfb  0.74s       5 KB
+round 2 PyPI JSON         direct     2.22s ttfb  2.13s     119 KB
+round 2 PyPI JSON         socks5     2.83s ttfb  2.12s     119 KB
+round 2 PyPI JSON         connect    5.85s ttfb  5.13s     119 KB
+round 2 PyPI JSON         ground     1.15s ttfb  0.92s     119 KB
+round 2 Hacker News       direct     2.43s ttfb  2.16s      31 KB
+round 2 Hacker News       socks5     2.30s ttfb  2.05s      31 KB
+round 2 Hacker News       connect    2.31s ttfb  1.93s      31 KB
+round 2 Hacker News       ground     1.43s ttfb  1.43s      31 KB
+round 2 Cloudflare trace  direct     2.89s ttfb  2.89s       0 KB
+round 2 Cloudflare trace  socks5     2.97s ttfb  2.97s       0 KB
+round 2 Cloudflare trace  connect    1.42s ttfb  1.42s       0 KB
 round 2 Cloudflare trace  ground     0.70s ttfb  0.70s       0 KB
+round 2 2 MB download     direct     5.42s ttfb  4.47s    1905 KB
+round 2 2 MB download     socks5    14.71s ttfb  3.71s    1905 KB
+round 2 2 MB download     connect   15.93s ttfb  5.04s    1905 KB
+round 2 2 MB download     ground    11.69s ttfb  0.87s    1905 KB
 ```
 
 </details>
