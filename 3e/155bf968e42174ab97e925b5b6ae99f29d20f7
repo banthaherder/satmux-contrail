@@ -1,0 +1,21 @@
+README.md
+  s_0daddae7eb5a62::t_2c64f02899f832 11-13,34-35
+docs/benchmarks.md
+  s_0daddae7eb5a62::t_e530cfbca75222 39,41,45,49,59-63,67-70,76-89,91-95,98,101-135,137-140
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3e155bf968e42174ab97e925b5b6ae99f29d20f7",
+  "prompts": {},
+  "sessions": {
+    "s_0daddae7eb5a62": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "61912a9c-f4b7-448a-91dd-f82e06504b22",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dawson Mortenson <dawson.mortenson@gmail.com>"
+    }
+  }
+}
