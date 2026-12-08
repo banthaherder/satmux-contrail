@@ -5,11 +5,23 @@ flights. Like a contrail, it is there for one flight only. One command creates t
 the local client. One command stops the client and deletes the relay. If you forget, the relay deletes
 itself at the end of its TTL.
 
-![satmux-contrail quick benchmark on a flight, 5 rounds: direct 2.34 s, SOCKS5 2.41 s, ground fetch 1.35 s for 6 sites](docs/img/quick-benchmark.png)
+![satmux-contrail quick benchmark on a flight, 5 rounds: direct 1.80 s, SOCKS5 1.57 s, ground fetch 0.82 s for 6 sites](docs/img/quick-benchmark.png)
 
-Measured on a flight with Intelsat Wi-Fi, in 5 rounds: ground fetch loaded 6 sites 1.7 times faster
-than direct. SOCKS5 keeps TLS end to end, and it was about as fast as direct (1.0 times). Large
-downloads were slower through satmux. See [Benchmarks](docs/benchmarks.md).
+Flight 3, Intelsat Wi-Fi, 5 rounds, with the relay near the internet exit and carrier rotation on:
+ground fetch loaded 6 sites 2.2 times faster than direct. SOCKS5 keeps TLS end to end, and it was 1.2
+times faster. No request failed. See [Benchmarks](docs/benchmarks.md).
+
+Is it worth it? Results from three flights, all with Intelsat Wi-Fi:
+
+| Use | Speed against direct | Limit |
+|---|---|---|
+| Ground fetch (`127.0.0.1:8081`): curl, scripts, API calls, `satmux-get` | About 2 times on small requests, 2 to 3 times on downloads | TLS ends on the relay, so use it for public data only. Each tool must use port 8081. |
+| SOCKS5 or system proxy (browser, apps, logins) | 1.0 to 1.2 times | A small gain. |
+| Reliability | No gain seen | Direct traffic did not fail on these flights. |
+
+Two conditions are necessary. The relay must be near the current internet exit: a relay in the wrong
+place made SOCKS5 0.7 times as fast as direct. Carrier rotation must be on: without it, most downloads
+stopped at about 1 Mbit/s. The default rotation and [dual relays](#dual-relays) satisfy both conditions.
 
 satmux is by Thomas Marchand ([Th0rgal](https://github.com/Th0rgal)). This project is a wrapper that
 deploys and controls it. See [Credits](#credits).
@@ -19,7 +31,7 @@ traffic through it.
 
 ## Status
 
-Tests in December 2026 on two flights with Intelsat (AS22351) Wi-Fi:
+Tests in December 2026 on three flights with Intelsat (AS22351) Wi-Fi:
 
 | Item | Result |
 |---|---|
@@ -32,6 +44,9 @@ Tests in December 2026 on two flights with Intelsat (AS22351) Wi-Fi:
 | TTL order (schedule before the instance on create, after it on destroy) | Done. |
 | `satmuxctl benchmark --quick` and upstream `bin/satmux-bench` (Sydney relay) | Ground fetch 1.3 to 2.1 times faster than direct in 5 runs. SOCKS5 0.7 to 1.2 times (1.0 times in the run with 5 rounds). No failures. See [Benchmarks](docs/benchmarks.md). |
 | `satmuxctl benchmark` (Sydney relay, one request at a time) | Small requests: ground fetch 3.0 times faster than direct, SOCKS5 and HTTP CONNECT about the same. A 1.9 MB download was not faster in a stable way. See [Benchmarks](docs/benchmarks.md). |
+| Carrier rotation, 2 MB or 2 minutes (flight 3) | Capped downloads fell from 11 of 15 to 1 of 30. Fresh carriers downloaded 2 to 3 times faster than direct. |
+| Relay on port 443 (flight 3) | No gain. |
+| `satmuxctl dual up` (flight 3, Sydney and Oregon) | Done. The front chose the faster relay. When the exit moved to Tokyo, SOCKS5 and HTTP went direct (the relays were 307 ms slower), and the 10-minute fallback wait for a Tokyo relay started. A full rebuild is not seen yet. |
 | TTL schedule deletes the instance | Not seen yet. Each session ended with `down` before its TTL. |
 | `proxy on/off`, `refresh-firewall`, `extend`, `cleanup --delete` | Not done (`extend`: checked with `terraform plan` only). |
 | IPv6 (`dualstack`), Linux client | Not done. |
@@ -68,6 +83,11 @@ costs less than $0.01:
 - Two `satmuxctl up` runs at the same time overwrote each other's SSH keys and PSK. Now `satmuxctl`
   holds a lock (`.state/.lock`) during each command that changes the session. A second command stops
   with an error.
+- Flight 3 exited in Honolulu, then in Perth, then in Tokyo. Each move changed the best Region.
+- After some use, a carrier became slow (about 1 Mbit/s), and new connections stayed fast. Carrier
+  rotation (`--rotate-mb`, `--rotate-min`) keeps the carriers new.
+- The GitHub API allows 60 requests per hour per IP without a token. All satmux modes share the relay
+  IP, so long benchmarks got HTTP 403. `gh` with a login has a higher limit.
 
 ## How it works
 
@@ -166,6 +186,47 @@ curl http://127.0.0.1:8081/https://example.com/
 vendor/satmux/bin/satmux-get https://example.com/file.tar.gz   # parallel range download
 ```
 
+## Dual relays
+
+The internet exit of a flight can move: on flight 3, it moved three times. In dual mode, two relays run
+at the same time, and a local front sends each new connection to the better route:
+
+```text
+apps --> front 127.0.0.1:1080 SOCKS5, :8080 HTTP, :8081 ground fetch
+           |--> relay a (for example Sydney)   127.0.0.1:11080 / 18080 / 18081
+           |--> relay b (for example Oregon)   127.0.0.1:21080 / 28080 / 28081
+           '--> direct (SOCKS5 and HTTP only, when the relays are slower)
+```
+
+```bash
+./satmuxctl dual up --region ap-southeast-2 --region us-west-2   # two new relays, then the front
+./satmuxctl dual up --region us-west-2   # keep the current relay as relay a, add relay b
+./satmuxctl dual status                  # routes, probe times, internet exit, events
+./satmuxctl dual down                    # stop the front and delete both relays
+```
+
+Every 30 seconds, the watcher in the front does these checks:
+
+- It measures a ground fetch and a SOCKS5 request through each relay, and a direct request.
+- The faster relay becomes active when it wins by 60 ms in two checks in a row. The front stops using
+  a relay at once when it fails two checks in a row.
+- SOCKS5 and HTTP go direct when the active relay is slower than direct by 150 ms in two checks in a
+  row, or when no relay works. They use the relay again when it is about as fast as direct. Ground
+  fetch always uses a relay.
+- The Cloudflare trace page names the internet exit (for example `NRT`). When it changes, the watcher
+  compares the Regions again.
+- Fallback: when a new Region beats both relays by 80 ms for 10 minutes, the watcher deletes the relay
+  that is not in use and makes a new one in that Region. Use `--fallback-wait` to change the wait, or
+  `--no-fallback` to stop rebuilds.
+
+Choose the two Regions by the expected internet exits, not by the airports. On flight 3, Intelsat used
+exits in Honolulu, Perth and Tokyo.
+
+Each relay is a separate session: relay a uses `.state/`, and relay b uses `.state/slots/b/`. For
+example, `./satmuxctl --slot b status` shows relay b. In dual mode, `proxy on` points the macOS proxy
+at the front. Two relays cost about $0.013 per hour. After the exit IP changes, the SSH rule of each
+relay allows only the old IP, so `status` and `logs` stop for that relay. The proxies continue.
+
 ## Other commands
 
 | Command | What it does |
@@ -184,6 +245,9 @@ vendor/satmux/bin/satmux-get https://example.com/file.tar.gz   # parallel range 
 | `ssh` | Opens SSH to the relay with the session host key. |
 | `resolve LOCATION` | Shows the Region for a location. No network. |
 | `down` | Restores the proxy settings, stops the client, destroys the relay and removes the session files. |
+| `dual up/status/down` | Two relays and a local front with a watcher and fallback. See [Dual relays](#dual-relays). |
+| `plan` | Shows the Terraform plan of the session. Read-only. |
+| `--slot NAME` | Runs a command for one relay of dual mode, for example `./satmuxctl --slot b status`. |
 
 ## Region selection
 
@@ -386,17 +450,16 @@ terraform/                 instance, firewall, key pair, TTL schedule and role (
 tests/test_regions.py      offline unit tests
 docs/benchmarks.md         benchmark results from flights
 docs/img/                  benchmark screenshots
-.state/                    session files (not in Git): PSK, keys, state, logs
+.state/                    session files (not in Git): PSK, keys, state, logs; slots/ and front/ in dual mode
 vendor/satmux/             upstream checkout at the pinned commit (not in Git)
 ```
 
 ## Follow-ups
 
 - Do the ground test in [Status](#status). Add the results of each new flight to [Benchmarks](docs/benchmarks.md).
-- Test the relay on port 443 (`up --port 443`). On flight 2, one satmux stream was slow and direct
-  HTTPS was not. The cabin network can treat port 443 in a different way.
 - Add a large-download test with parallel streams (upstream `bin/satmux-get`) to `satmuxctl benchmark`.
-- Add a `move` command. When the egress changes, it destroys the relay and makes a new one in the best Region.
+- See a fallback rebuild from start to end in dual mode. Add a timestamp to each carrier rotation in the log.
+- Suggest the Region pair for `dual up` from the history of exits for each provider.
 - Add the private IPv4 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) to `IPAddressDeny` in the
   unit. Now an authenticated stream can open private addresses, for example other Lightsail instances
   in the Region.

@@ -8,8 +8,7 @@ terraform {
     }
   }
 
-  # Local state for the POC. satmuxctl keeps one session at a time in ../.state/.
-  backend "local" {
-    path = "../.state/terraform.tfstate"
-  }
+  # Local state. satmuxctl sets the path at init (-backend-config=path=...) and uses one TF_DATA_DIR
+  # for each relay slot, so two relays (dual mode) have separate states.
+  backend "local" {}
 }

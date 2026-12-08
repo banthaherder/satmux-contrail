@@ -28,7 +28,7 @@ Setup:
 `satmuxctl benchmark --quick` loads the 6 sites of upstream `bin/satmux-bench` at the same time. It
 does this for each mode, one mode after the other.
 
-![satmux-contrail quick benchmark, 5 rounds: direct 2.34 s, SOCKS5 2.41 s, ground fetch 1.35 s for 6 sites](img/quick-benchmark.png)
+![satmux-contrail quick benchmark, 5 rounds: direct 2.34 s, SOCKS5 2.41 s, ground fetch 1.35 s for 6 sites](img/quick-benchmark-flight2.png)
 
 Time to load the 6 sites at the same time, in the sequence of the runs (median of the rounds):
 
@@ -153,3 +153,51 @@ round 2 2 MB download     ground    11.69s ttfb  0.87s    1905 KB
 ```
 
 </details>
+
+## Flight 3, December 2026
+
+Setup:
+
+- Cabin Wi-Fi: Intelsat (AS22351). The internet exit moved during the flight: Honolulu, then Perth, then
+  Tokyo. The relay was in Oregon for the Honolulu exit and in Sydney for the Perth exit.
+- Relays: Lightsail `nano_3_0` (Oregon) and `nano_3_2` (Sydney), Ubuntu 24.04, BBR, 12 carriers.
+- The quick benchmark used npm registry and Python Docs in place of the GitHub API and Hacker News.
+  Run 3 still used the GitHub API, and its 5 failures for each satmux mode are GitHub's limit of 60
+  requests per hour per IP without a token.
+
+### Quick benchmark
+
+Time to load the 6 sites at the same time (median of 5 rounds):
+
+| Run | Exit | Relay | Port | Rotation | RTT (ping) | Direct | SOCKS5 | Ground fetch | Failures |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | Honolulu | Oregon | 8444 | off | 799 ms | 2.15 s | 2.01 s (1.1 times) | 1.02 s (2.1 times) | 0 |
+| 2 | Honolulu | Oregon | 443 | off | 1472 ms | 2.93 s | 2.63 s (1.1 times) | 1.40 s (2.1 times) | 0 |
+| 3 | Honolulu | Oregon | 443 | 2 MB / 2 min | 770 ms | 2.44 s | 2.30 s (1.1 times) | 1.28 s (1.9 times) | 10 |
+| 4 | Perth | Oregon (wrong place) | 8444 | 2 MB / 2 min | 767 ms | 1.73 s | 2.36 s (0.7 times) | 1.13 s (1.5 times) | 0 |
+| 5 (screenshot) | Perth | Sydney | 8444 | 2 MB / 2 min | 677 ms | 1.80 s | 1.57 s (1.2 times) | 0.82 s (2.2 times) | 0 |
+
+### Full benchmark: downloads
+
+Download of the 1.9 MB `.tar.gz` file, 5 rounds for each run, Oregon relay and Honolulu exit. A download
+is "capped" when it is slower than 2 Mbit/s. Speeds are medians in Mbit/s:
+
+| Run | Capped satmux downloads | Direct | SOCKS5 | HTTP CONNECT | Ground fetch |
+|---|---|---|---|---|---|
+| 8444, rotation off | 3 of 15 | 4.1 | 4.2 | 3.8 | 13.2 |
+| 443, rotation off | 11 of 15 | 3.5 | 1.1 | 1.1 | 1.3 |
+| 443, rotation 4 MB / 5 min (mostly after the run) | 6 of 15 | 3.8 | 2.1 | 2.7 | 9.9 |
+| 443, rotation 2 MB / 2 min | 1 of 15 | 3.5 | 4.0 | 3.5 | 10.4 |
+| 443, rotation 2 MB / 2 min, again | 0 of 15 | 3.8 | 3.9 | 3.4 | 8.4 |
+
+### What flight 3 shows
+
+- Fresh carriers are fast: ground fetch downloaded the 1.9 MB file at 8 to 14 Mbit/s, 2 to 3 times
+  faster than direct. After some use, a carrier became slow (about 1 Mbit/s) while new direct
+  connections stayed fast. Rotation (a new carrier after 2 MB or 2 minutes, when idle) kept almost all
+  downloads fast: 1 capped download in 30.
+- Port 443 did not help. Without rotation, more downloads were capped on port 443 than on port 8444.
+- The relay must be near the internet exit. When the exit moved to Perth with the relay in Oregon,
+  SOCKS5 was 0.7 times as fast as direct. With the relay in Sydney, it was 1.2 times as fast.
+- With the relay in the correct place and rotation on (run 5), ground fetch was 2.2 times faster than
+  direct, SOCKS5 was 1.2 times faster, and no request failed.

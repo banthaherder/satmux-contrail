@@ -11,9 +11,11 @@ Run './satmuxctl <command> -h' for the options of a command.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import concurrent.futures
 import fcntl
+import functools
 import hashlib
 import hmac
 import http.client
@@ -30,9 +32,12 @@ import socket
 import ssl
 import stat
 import statistics
+import struct
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -41,7 +46,9 @@ ROOT = Path(__file__).resolve().parent
 TF_DIR = ROOT / "terraform"
 CONFIG_DIR = ROOT / "config"
 SCRIPTS_DIR = ROOT / "scripts"
-STATE_DIR = ROOT / ".state"
+STATE_ROOT = ROOT / ".state"
+STATE_DIR = STATE_ROOT  # the relay slot in use; main() changes it for --slot
+SLOT = "a"
 VENDOR_DIR = ROOT / "vendor" / "satmux"
 RESULTS_DIR = ROOT / "results"
 
@@ -173,14 +180,15 @@ def require_session() -> dict:
 LOCKED_COMMANDS = {"up", "down", "refresh-firewall", "client", "proxy", "cleanup", "extend"}
 
 
-def acquire_lock(cmd: str) -> int:
+def acquire_lock(cmd: str, path: Optional[Path] = None) -> int:
     """One session-changing command at a time.
 
     Two 'up' runs at once overwrite each other's SSH keys and PSK in .state/ (seen on
     2026-12-08). The lock ends when this process exits; child processes do not inherit it.
     """
-    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
-    fd = os.open(STATE_DIR / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    path = path or STATE_DIR / ".lock"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -654,15 +662,16 @@ def print_cost(e: dict, hours: float, download_gb: float, region: str, bundle_id
 # --------------------------------------------------------------------------- terraform
 
 TF_PROGRESS = re.compile(r"(Creating\.\.\.|Creation complete|Destroying\.\.\.|Destruction complete|Modifying\.\.\."
-                         r"|Modifications complete|^Error|Plan:|Apply complete|Destroy complete|No changes)")
+                         r"|Modifications complete|^Error|Plan:|Apply complete|Destroy complete|No changes|must be replaced|will be updated in-place)")
 
 
 def tf_env() -> dict:
-    return {**os.environ, "TF_IN_AUTOMATION": "1", "TF_INPUT": "0"}
+    # One TF_DATA_DIR for each relay slot, so two relays (dual mode) keep separate backends and states.
+    return {**os.environ, "TF_IN_AUTOMATION": "1", "TF_INPUT": "0", "TF_DATA_DIR": str(STATE_DIR / ".terraform")}
 
 
 def tf_run(args: list, label: str) -> None:
-    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     log_path = sp("terraform.log")
     with open(log_path, "a") as log:
         log.write(f"\n=== {iso(utcnow())} terraform {args[0]}\n")
@@ -694,9 +703,11 @@ def tf_run(args: list, label: str) -> None:
 
 
 def tf_init() -> None:
-    if (TF_DIR / ".terraform" / "providers").exists() and (TF_DIR / ".terraform" / "terraform.tfstate").exists():
+    data = STATE_DIR / ".terraform"
+    if (data / "providers").exists() and (data / "terraform.tfstate").exists():
         return
-    tf_run(["init", "-input=false", "-no-color"], "init")
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tf_run(["init", "-input=false", "-no-color", f"-backend-config=path={sp('terraform.tfstate')}"], "init")
 
 
 def tf_apply() -> None:
@@ -874,8 +885,11 @@ def busy_ports(ports: list) -> list:
     busy = []
     for port in ports:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        # Like asyncio.start_server: ignore TIME_WAIT leftovers, still catch a real listener.
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("127.0.0.1", port))
+            s.listen(1)
         except OSError:
             busy.append(port)
         finally:
@@ -902,9 +916,7 @@ def start_client(s: dict, psk: str, wait: float = 90.0) -> None:
     pid = client_pid()
     if pid:
         raise Fail(f"the satmux client is already running (pid {pid}); use './satmuxctl client restart'")
-    others = other_satmux_clients()
-    if others:
-        raise Fail("another satmux client is running; stop it first:\n  " + "\n  ".join(others))
+    # Clients of other slots (dual mode) may run; busy_ports() below catches a real port conflict.
     ports = [int(s["socks_port"]), int(s["http_port"]), int(s["fast_port"])]
     busy = busy_ports(ports)
     if busy:
@@ -916,7 +928,7 @@ def start_client(s: dict, psk: str, wait: float = 90.0) -> None:
         cmd += ["--bind-interface", iface]
     cmd += ["--rotate-mb", f"{float(s.get('rotate_mb', DEFAULT_ROTATE_MB)):g}", "--rotate-min", f"{float(s.get('rotate_min', DEFAULT_ROTATE_MIN)):g}"]
     cmd += ["--", "--carriers", str(s["carriers"]), "--socks-port", str(ports[0]),
-            "--http-port", str(ports[1]), "--fast-port", str(ports[2])]
+            "--http-port", str(ports[1]), "--fast-port", str(ports[2]), "--gh-sock", gh_sock_path()]
     log_path = sp("client.log")
     offset = log_path.stat().st_size if log_path.exists() else 0
     with open(log_path, "ab") as log:
@@ -956,9 +968,9 @@ def stop_client() -> bool:
         info(f"stopped the satmux client (pid {pid})")
     sp("client.pid").unlink(missing_ok=True)
     try:
-        st = os.lstat(GH_SOCK)
+        st = os.lstat(gh_sock_path())
         if stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid():
-            os.unlink(GH_SOCK)
+            os.unlink(gh_sock_path())
     except FileNotFoundError:
         pass
     return bool(pid)
@@ -972,7 +984,9 @@ def macos_proxy(on: bool, s: dict) -> None:
     if sys.platform != "darwin":
         raise Fail("the system proxy integration uses macOS networksetup; it works on macOS only")
     ensure_upstream(s["satmux_ref"])
-    env = {**os.environ, "SATMUX_SOCKS_PORT": str(s["socks_port"]), "SATMUX_HTTP_PORT": str(s["http_port"])}
+    # In dual mode the system proxy points at the front, which picks the better relay (or direct).
+    socks, http_p = (FRONT_PORTS[0], FRONT_PORTS[1]) if front_pid() else (s["socks_port"], s["http_port"])
+    env = {**os.environ, "SATMUX_SOCKS_PORT": str(socks), "SATMUX_HTTP_PORT": str(http_p)}
     if on:
         s["system_proxy"] = True  # record first, so 'down' always restores
         save_session(s)
@@ -1063,7 +1077,7 @@ def new_session(a) -> dict:
     ssh_cidrs = check_cidrs(a.ssh_cidr) if a.ssh_cidr else detect_ssh_cidrs(iface)
     allowed = check_cidrs(a.allowed_cidr) if a.allowed_cidr else ["0.0.0.0/0"]
 
-    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
     psk = secrets.token_hex(32)  # 256-bit PSK; never passed to Terraform
     write_private(sp("psk"), psk + "\n")
@@ -1304,6 +1318,7 @@ def cmd_status(a) -> None:
     left = parse_iso(s["expires_at"]) - now
     pid = client_pid()
     rows = [
+        ("slot", f"{SLOT} ({STATE_DIR.relative_to(ROOT)}/)"),
         ("session", f"{s['name']} (phase {s.get('phase')})"),
         ("region", f"{s['region']} ({s.get('availability_zone')}), {s['bundle_id']}, {s['blueprint_id']}"),
         ("relay", f"{s.get('public_ip')}:{s['port']}"),
@@ -1622,7 +1637,7 @@ def cmd_client(a) -> None:
     if a.bind_interface:
         s["bind_interface"] = resolve_bind_interface(a.bind_interface)
         save_session(s)
-    for key in ("rotate_mb", "rotate_min"):
+    for key in ("rotate_mb", "rotate_min", "socks_port", "http_port", "fast_port"):
         if getattr(a, key, None) is not None:
             s[key] = getattr(a, key)
             save_session(s)
@@ -1708,7 +1723,7 @@ def cmd_resolve(a) -> None:
 def cmd_cleanup(a) -> None:
     validate_aws()
     s = load_session()
-    current = s["name"] if s else None
+    currents = all_session_names()
     try:
         regions = sorted(set(lightsail_region_names()) - disabled_regions())
     except AwsError as e:
@@ -1743,7 +1758,7 @@ def cmd_cleanup(a) -> None:
         return
     orphans = []
     for kind, region, name, state, expires in found:
-        mine = bool(current) and name.startswith(current)
+        mine = any(name.startswith(c) for c in currents)
         if kind != "error" and not mine:
             orphans.append((kind, region, name))
         tag = "current session" if mine else ("ERROR" if kind == "error" else "ORPHAN")
@@ -1771,12 +1786,585 @@ def cmd_cleanup(a) -> None:
             warn(f"could not delete {kind} {name}: {e}")
 
 
+# --------------------------------------------------------------------------- dual relays
+
+SLOT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,11}$")
+DUAL_SLOTS = ("a", "b")
+DUAL_PORTS = {"a": (11080, 18080, 18081), "b": (21080, 28080, 28081)}
+FRONT_PORTS = (1080, 8080, 8081)
+PROBE_HOST, PROBE_PATH = "www.cloudflare.com", "/cdn-cgi/trace"
+
+
+def slot_dir(slot: str) -> Path:
+    """Slot 'a' keeps the classic .state/ layout; other slots live in .state/slots/<name>/."""
+    return STATE_ROOT if slot == "a" else STATE_ROOT / "slots" / slot
+
+
+def front_dir() -> Path:
+    return STATE_ROOT / "front"
+
+
+def gh_sock_path() -> str:
+    return GH_SOCK if SLOT == "a" else f"/tmp/satmux-gh-tls-{SLOT}.sock"
+
+
+def read_json(path: Path) -> Optional[dict]:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def all_session_names() -> list:
+    dirs = [STATE_ROOT, *sorted((STATE_ROOT / "slots").glob("*"))]
+    return [x["name"] for x in (read_json(d / "session.json") for d in dirs if d.is_dir()) if x and x.get("name")]
+
+
+def slot_session(slot: str) -> Optional[dict]:
+    return read_json(slot_dir(slot) / "session.json")
+
+
+def slot_client_running(slot: str) -> bool:
+    try:
+        pid = int((slot_dir(slot) / "client.pid").read_text().strip())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return False
+    return "satmux-client.py" in pid_cmdline(pid)
+
+
+def front_pid() -> Optional[int]:
+    try:
+        pid = int((front_dir() / "front.pid").read_text().strip())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    return pid if "dual watch" in pid_cmdline(pid) else None
+
+
+def parse_colo(text: str) -> Optional[str]:
+    m = re.search(r"(?m)^colo=([A-Z]{3})\s*$", text)
+    return m.group(1) if m else None
+
+
+class Selector:
+    """Choose the routes of the front from probe times in ms (None = the probe failed).
+
+    active: the relay for ground fetch, and for SOCKS5/HTTP when 'direct' is off. Another relay
+    takes over when it is faster by margin_ms in two checks in a row, or at once when the active
+    relay fails two checks in a row.
+    direct: SOCKS5/HTTP skip the relays when the active relay is slower than a direct request by
+    direct_margin_ms in two checks in a row, or when no relay works. They use the relay again when
+    it is at most margin_ms / 2 slower than direct in two checks in a row.
+    """
+
+    def __init__(self, margin_ms: float = 60.0, direct_margin_ms: float = 150.0, window: int = 4):
+        self.margin, self.direct_margin, self.window = margin_ms, direct_margin_ms, window
+        self.samples: dict = {}
+        self.active: Optional[str] = None
+        self.direct = False
+        self._switch = 0
+        self._direct = 0
+
+    def add(self, key: str, ms: Optional[float]) -> None:
+        s = self.samples.setdefault(key, [])
+        s.append(ms)
+        del s[:-self.window]
+
+    def median(self, key: str) -> Optional[float]:
+        ok = [x for x in self.samples.get(key, []) if x is not None]
+        return statistics.median(ok) if ok else None
+
+    def failing(self, key: str) -> bool:
+        last = self.samples.get(key, [])[-2:]
+        return len(last) == 2 and last[0] is None and last[1] is None
+
+    def decide(self, relays) -> list:
+        events = []
+        healthy = [r for r in relays if self.median(f"gate:{r}") is not None and not self.failing(f"gate:{r}")]
+        if not healthy:
+            self.active, self._switch = None, 0
+        else:
+            best = min(healthy, key=lambda r: self.median(f"gate:{r}"))
+            if self.active not in healthy:
+                reason = "first choice" if self.active is None else "the active relay fails"
+                events.append(f"active relay {self.active or '-'} -> {best} ({reason})")
+                self.active, self._switch = best, 0
+            elif best != self.active and self.median(f"gate:{best}") < self.median(f"gate:{self.active}") - self.margin:
+                self._switch += 1
+                if self._switch >= 2:
+                    gain = self.median(f"gate:{self.active}") - self.median(f"gate:{best}")
+                    events.append(f"active relay {self.active} -> {best} ({gain:.0f} ms faster)")
+                    self.active, self._switch = best, 0
+            else:
+                self._switch = 0
+        a = self.active
+        sm = self.median(f"socks:{a}") if a else None
+        dm = self.median("direct")
+        if a is None or sm is None or self.failing(f"socks:{a}"):
+            if not self.direct:
+                events.append("SOCKS5/HTTP go direct (no relay works)")
+            self.direct, self._direct = True, 0
+        elif dm is None:
+            self._direct = 0
+        elif not self.direct and sm > dm + self.direct_margin:
+            self._direct += 1
+            if self._direct >= 2:
+                events.append(f"SOCKS5/HTTP go direct (relay {a} is {sm - dm:.0f} ms slower than direct)")
+                self.direct, self._direct = True, 0
+        elif self.direct and sm <= dm + self.margin / 2:
+            self._direct += 1
+            if self._direct >= 2:
+                events.append(f"SOCKS5/HTTP use relay {a} again ({sm:.0f} ms, direct {dm:.0f} ms)")
+                self.direct, self._direct = False, 0
+        else:
+            self._direct = 0
+        return events
+
+
+def _read_all(sock) -> bytes:
+    data = b""
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            return data
+        data += chunk
+
+
+def probe_direct(iface: Optional[str] = None) -> tuple:
+    """A new HTTPS request straight to the probe host, as a normal app makes it. Returns (ms, colo)."""
+    t0 = time.monotonic()
+    try:
+        body = https_get(PROBE_HOST, PROBE_PATH, iface, timeout=20)
+    except (OSError, http.client.HTTPException):
+        return None, None
+    return (time.monotonic() - t0) * 1000, parse_colo(body.decode(errors="replace"))
+
+
+def probe_socks(port: int) -> Optional[float]:
+    """A new HTTPS request through a satmux SOCKS5 port (TLS end to end)."""
+    t0 = time.monotonic()
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s.settimeout(20)
+        s.sendall(b"\x05\x01\x00")
+        if _recv_exact(s, 2) != b"\x05\x00":
+            raise OSError("SOCKS5 greeting failed")
+        host = PROBE_HOST.encode()
+        s.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host + struct.pack("!H", 443))
+        rep = _recv_exact(s, 10)
+        if len(rep) < 2 or rep[1] != 0:
+            raise OSError("SOCKS5 connect failed")
+        tls = ssl.create_default_context().wrap_socket(s, server_hostname=PROBE_HOST)
+        tls.sendall(f"GET {PROBE_PATH} HTTP/1.1\r\nHost: {PROBE_HOST}\r\nUser-Agent: satmuxctl/1\r\n"
+                    "Connection: close\r\n\r\n".encode())
+        data = _read_all(tls)
+        tls.close()
+    except OSError:
+        return None
+    return (time.monotonic() - t0) * 1000 if b"colo=" in data else None
+
+
+def probe_gate(port: int) -> Optional[float]:
+    """A ground fetch of the probe page through a satmux gate port (one satellite round trip)."""
+    t0 = time.monotonic()
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s.settimeout(20)
+        s.sendall(f"GET /https://{PROBE_HOST}{PROBE_PATH} HTTP/1.1\r\nHost: satmux\r\n\r\n".encode())
+        data = _read_all(s)
+        s.close()
+    except OSError:
+        return None
+    return (time.monotonic() - t0) * 1000 if data.startswith(b"HTTP/1.1 200") and b"colo=" in data else None
+
+
+async def _splice(r1, w1, r2, w2) -> None:
+    async def pipe(r, w):
+        try:
+            while True:
+                data = await r.read(65536)
+                if not data:
+                    break
+                w.write(data)
+                await w.drain()
+            if w.can_write_eof():
+                w.write_eof()
+        except (OSError, ConnectionError):
+            pass
+
+    try:
+        await asyncio.gather(pipe(r1, w2), pipe(r2, w1))
+    finally:
+        for w in (w1, w2):
+            try:
+                w.close()
+            except Exception:
+                pass
+
+
+async def _direct(reader, writer, kind: int) -> None:
+    """SOCKS5 (kind 0) or HTTP proxy (kind 1) straight to the target, as if satmux were off."""
+    try:
+        if kind == 0:
+            _, nmethods = await reader.readexactly(2)
+            await reader.readexactly(nmethods)
+            writer.write(b"\x05\x00")
+            _, cmd, _, atyp = await reader.readexactly(4)
+            if atyp == 1:
+                host = socket.inet_ntoa(await reader.readexactly(4))
+            elif atyp == 3:
+                host = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, await reader.readexactly(16))
+            else:
+                raise OSError("bad SOCKS5 address type")
+            port = struct.unpack("!H", await reader.readexactly(2))[0]
+            if cmd != 1:
+                writer.write(b"\x05\x07\x00\x01" + bytes(6))
+                await writer.drain()
+                raise OSError("only SOCKS5 CONNECT is supported")
+            try:
+                r2, w2 = await asyncio.wait_for(asyncio.open_connection(host, port), 20)
+            except (OSError, asyncio.TimeoutError):
+                writer.write(b"\x05\x04\x00\x01" + bytes(6))
+                await writer.drain()
+                raise
+            writer.write(b"\x05\x00\x00\x01" + bytes(6))
+            await writer.drain()
+        else:
+            parts = (await reader.readline()).decode("latin-1").split()
+            headers = []
+            while True:
+                line = await reader.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                headers.append(line)
+            if len(parts) < 3:
+                raise OSError("bad HTTP proxy request")
+            method, target, proto = parts[:3]
+            if method.upper() == "CONNECT":
+                host, _, port = target.rpartition(":")
+                r2, w2 = await asyncio.wait_for(asyncio.open_connection(host.strip("[]"), int(port or 443)), 20)
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+            else:
+                u = urllib.parse.urlsplit(target)
+                if u.scheme != "http" or not u.hostname:
+                    raise OSError("not an absolute http:// URL")
+                r2, w2 = await asyncio.wait_for(asyncio.open_connection(u.hostname, u.port or 80), 20)
+                path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+                w2.write(f"{method} {path} {proto}\r\n".encode("latin-1")
+                         + b"".join(h for h in headers if not h.lower().startswith(b"proxy-")) + b"\r\n")
+        await _splice(reader, writer, r2, w2)
+    except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+        try:
+            writer.close()
+        except Exception:
+            pass
+
+
+async def _front_conn(reader, writer, kind: int, sel: Selector) -> None:
+    if kind < 2 and sel.direct:
+        await _direct(reader, writer, kind)
+        return
+    order = ([sel.active] if sel.active else []) + [s for s in DUAL_SLOTS if s != sel.active]
+    for slot in order:
+        try:
+            r2, w2 = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", DUAL_PORTS[slot][kind]), 3)
+        except (OSError, asyncio.TimeoutError):
+            continue
+        await _splice(reader, writer, r2, w2)
+        return
+    if kind < 2:
+        await _direct(reader, writer, kind)
+        return
+    try:
+        writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\nno satmux relay answers\n")
+        await writer.drain()
+    finally:
+        writer.close()
+
+
+def _usable_regions() -> set:
+    try:
+        return set(lightsail_region_names()) - disabled_regions()
+    except (AwsError, Fail):
+        return set()
+
+
+async def _fallback_check(sel: Selector, cfg: dict, usable: set, fb: dict, log, margin_ms: float, wait_s: float) -> None:
+    """Rebuild the relay that is not in use when a new Region beats both relays for wait_s seconds."""
+    regions = {s: (slot_session(s) or {}).get("region") for s in DUAL_SLOTS}
+    try:
+        eg = await asyncio.to_thread(detect_egress, None)
+    except (OSError, ValueError, http.client.HTTPException):
+        return
+    near = []
+    if eg.get("lat") is not None:
+        near = [r for r, _ in nearest_regions(eg["lat"], eg["lon"], cfg, usable or None, 3)]
+    geo = geo_region_for(eg.get("country"), eg.get("lat"), eg.get("lon"), cfg)
+    cands = [r for r in dict.fromkeys([geo, *near, *regions.values()]) if r and (not usable or r in usable)]
+    probes = await asyncio.to_thread(probe_regions, cands, None, 4)
+    rel = {r: v["rel_median_ms"] for r, v in probes.items() if v.get("n", 0) >= 2}
+    have = [rel[r] for r in regions.values() if r in rel]
+    best = min(rel, key=rel.get) if rel else None
+    if not best or not have or best in regions.values() or rel[best] >= min(have) - margin_ms:
+        if fb["target"]:
+            log(f"fallback: {fb['target']} no longer wins, so no rebuild")
+        fb.update(target=None, since=None)
+        return
+    if fb["target"] != best:
+        fb.update(target=best, since=time.monotonic())
+        log(f"fallback: {best} is {min(have) - rel[best]:.0f} ms faster than both relays; "
+            f"rebuild if this lasts {wait_s / 60:g} min")
+        return
+    if time.monotonic() - fb["since"] < wait_s:
+        return
+    slot = next((s for s in DUAL_SLOTS if s != sel.active), "b")
+    fb.update(target=None, since=None, slot=slot)
+    fb["task"] = asyncio.create_task(_rebuild_slot(slot, best, log))
+
+
+async def _rebuild_slot(slot: str, region: str, log) -> None:
+    other = next(s for s in DUAL_SLOTS if s != slot)
+    exp = (slot_session(other) or slot_session(slot) or {}).get("expires_at")
+    hours = max(1.0, (parse_iso(exp) - utcnow()).total_seconds() / 3600) if exp else 12.0
+    ports = DUAL_PORTS[slot]
+    log(f"fallback: rebuild relay {slot} in {region} (about 3 min); the other relay or direct carries the traffic")
+    steps = [["down"]] if slot_session(slot) else []
+    steps.append(["up", "--region", region, "--ttl", f"{hours:.1f}h", "--socks-port", str(ports[0]),
+                  "--http-port", str(ports[1]), "--fast-port", str(ports[2])])
+    for args in steps:
+        p = await asyncio.create_subprocess_exec(sys.executable, str(ROOT / "satmuxctl"), "--slot", slot, *args,
+                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await p.communicate()
+        print(out.decode(errors="replace")[-3000:], flush=True)
+        if p.returncode != 0:
+            log(f"fallback: '{args[0]}' for relay {slot} failed (exit {p.returncode}); see .state/front/front.log")
+            return
+    log(f"fallback: relay {slot} is ready in {region}")
+
+
+def _write_front_state(sel: Selector, colo: Optional[str], events: list, fb: dict) -> None:
+    st = {
+        "pid": os.getpid(), "updated_at": iso(utcnow()), "exit": colo, "active": sel.active,
+        "socks_http_route": "direct" if sel.direct else sel.active, "direct_ms": sel.median("direct"),
+        "slots": {s: {"region": (slot_session(s) or {}).get("region"), "relay": (slot_session(s) or {}).get("public_ip"),
+                      "gate_ms": sel.median(f"gate:{s}"), "socks_ms": sel.median(f"socks:{s}"),
+                      "client": slot_client_running(s)} for s in DUAL_SLOTS},
+        "fallback": {"target": fb["target"],
+                     "waited_min": round((time.monotonic() - fb["since"]) / 60, 1) if fb["since"] else None,
+                     "rebuilding": fb["slot"] if fb["task"] and not fb["task"].done() else None},
+        "events": events[-20:],
+    }
+    write_private(front_dir() / "front.json", json.dumps(st, indent=2) + "\n")
+
+
+async def dual_watch(a) -> None:
+    """The front: SOCKS5/HTTP/ground-fetch ports that forward to the better relay, plus the watcher."""
+    sel = Selector(a.margin, a.direct_margin)
+    events: list = []
+
+    def log(msg: str) -> None:
+        line = f"{iso(utcnow())} {msg}"
+        events.append(line)
+        del events[:-50]
+        print(line, flush=True)
+
+    front_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    servers = []
+    for kind, port in enumerate(FRONT_PORTS):
+        servers.append(await asyncio.start_server(functools.partial(_front_conn, kind=kind, sel=sel), "127.0.0.1", port))
+    log(f"front listening on 127.0.0.1:{FRONT_PORTS[0]} (SOCKS5), :{FRONT_PORTS[1]} (HTTP), "
+        f":{FRONT_PORTS[2]} (ground fetch)")
+    cfg = load_json("regions.json")
+    usable = set() if a.no_fallback else await asyncio.to_thread(_usable_regions)
+    fb = {"target": None, "since": None, "last": 0.0, "task": None, "slot": None}
+    colo = None
+    while True:
+        rebuilding = fb["slot"] if fb["task"] and not fb["task"].done() else None
+        live = [s for s in DUAL_SLOTS if s != rebuilding and slot_session(s) and slot_client_running(s)]
+        jobs = {"direct": asyncio.to_thread(probe_direct, None)}
+        for s in live:
+            jobs[f"gate:{s}"] = asyncio.to_thread(probe_gate, DUAL_PORTS[s][2])
+            jobs[f"socks:{s}"] = asyncio.to_thread(probe_socks, DUAL_PORTS[s][0])
+        res = dict(zip(jobs, await asyncio.gather(*jobs.values())))
+        d_ms, new_colo = res.pop("direct")
+        sel.add("direct", d_ms)
+        for s in DUAL_SLOTS:
+            sel.add(f"gate:{s}", res.get(f"gate:{s}"))
+            sel.add(f"socks:{s}", res.get(f"socks:{s}"))
+        for e in sel.decide(DUAL_SLOTS):
+            log(e)
+        changed = bool(new_colo) and new_colo != colo
+        if changed:
+            log(f"internet exit is now {new_colo}" + (f" (was {colo})" if colo else ""))
+            colo = new_colo
+        due = 150 if fb["since"] else 300
+        if not a.no_fallback and not rebuilding and (changed or time.monotonic() - fb["last"] >= due):
+            fb["last"] = time.monotonic()
+            await _fallback_check(sel, cfg, usable, fb, log, a.fallback_margin, a.fallback_wait * 60)
+        _write_front_state(sel, colo, events, fb)
+        await asyncio.sleep(a.interval)
+
+
+def _prefix_output(p: subprocess.Popen, prefix: str) -> None:
+    for line in p.stdout:
+        print(prefix + line.rstrip("\n"), flush=True)
+
+
+def spawn_slot(slot: str, args: list) -> subprocess.Popen:
+    p = subprocess.Popen([sys.executable, str(ROOT / "satmuxctl"), "--slot", slot, *args],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(ROOT))
+    threading.Thread(target=_prefix_output, args=(p, f"  [{slot}] "), daemon=True).start()
+    return p
+
+
+def start_front(a) -> None:
+    busy = busy_ports(list(FRONT_PORTS))
+    if busy:
+        raise Fail(f"local ports {busy} are in use, and the front needs {list(FRONT_PORTS)}. "
+                   "Is a single-relay client still on them?")
+    front_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    (front_dir() / "front.json").unlink(missing_ok=True)
+    args = [sys.executable, str(ROOT / "satmuxctl"), "dual", "watch", "--interval", str(a.interval),
+            "--margin", str(a.margin), "--direct-margin", str(a.direct_margin),
+            "--fallback-margin", str(a.fallback_margin), "--fallback-wait", str(a.fallback_wait)]
+    if a.no_fallback:
+        args.append("--no-fallback")
+    with open(front_dir() / "front.log", "ab") as log:
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True, cwd=str(ROOT))
+    write_private(front_dir() / "front.pid", f"{p.pid}\n")
+    for _ in range(120):
+        if p.poll() is not None:
+            raise Fail(f"the front exited (code {p.returncode}):\n{tail_text(front_dir() / 'front.log', 15)}")
+        if (front_dir() / "front.json").exists():
+            info(f"front running (pid {p.pid}) on 127.0.0.1:{', '.join(map(str, FRONT_PORTS))}")
+            return
+        time.sleep(1)
+    raise Fail("the front wrote no state in 120 s; see .state/front/front.log")
+
+
+def dual_up(a) -> None:
+    regions = list(a.region or [])
+    jobs = []
+    for slot in DUAL_SLOTS:
+        ports = DUAL_PORTS[slot]
+        portargs = ["--socks-port", str(ports[0]), "--http-port", str(ports[1]), "--fast-port", str(ports[2])]
+        s = slot_session(slot)
+        if s:
+            if (s.get("socks_port"), s.get("http_port"), s.get("fast_port")) == ports and slot_client_running(slot):
+                info(f"relay {slot}: {s['region']} ({s.get('public_ip')}) is ready")
+            else:
+                jobs.append((slot, ["client", "restart" if slot_client_running(slot) else "start", *portargs]))
+        else:
+            if not regions:
+                others = [x["region"] for x in (slot_session(o) for o in DUAL_SLOTS) if x]
+                raise Fail(f"relay {slot} needs a Region: 'dual up --region R'"
+                           + (f" (relay a is in {others[0]})" if others else " for each new relay"))
+            jobs.append((slot, ["up", "--ttl", a.ttl, "--region", regions.pop(0), *portargs]))
+    if jobs:
+        info("starting: " + "; ".join(f"relay {s} {args[0]} {args[1] if args[0] == 'client' else ''}".strip()
+                                      for s, args in jobs))
+        procs = [(s, spawn_slot(s, args)) for s, args in jobs]
+        failed = [s for s, p in procs if p.wait() != 0]
+        time.sleep(0.3)  # let the output threads finish
+        if failed:
+            raise Fail(f"relay {', '.join(failed)} failed (see the [{failed[0]}] lines above)")
+    ra, rb = ((slot_session(s) or {}).get("region") for s in DUAL_SLOTS)
+    if ra == rb:
+        warn(f"both relays are in {ra}. For two Regions: 'dual down', then 'dual up --region R1 --region R2'")
+    if front_pid():
+        info(f"the front is already running (pid {front_pid()})")
+    else:
+        start_front(a)
+    dual_status()
+
+
+def dual_down(a) -> None:
+    pid = front_pid()
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        info(f"stopped the front (pid {pid})")
+    (front_dir() / "front.pid").unlink(missing_ok=True)
+    jobs = [s for s in DUAL_SLOTS if slot_session(s) or (slot_dir(s) / "terraform.tfstate").exists()]
+    procs = [(s, spawn_slot(s, ["down"])) for s in jobs]
+    failed = [s for s, p in procs if p.wait() != 0]
+    time.sleep(0.3)
+    if failed:
+        raise Fail(f"'down' failed for relay {', '.join(failed)}; run './satmuxctl --slot {failed[0]} down' again")
+    (front_dir() / "front.json").unlink(missing_ok=True)
+    info("dual mode is off; both relays are deleted")
+
+
+def dual_status() -> None:
+    st = read_json(front_dir() / "front.json") or {}
+    pid = front_pid()
+    print(f"  front        {'running, pid ' + str(pid) if pid else 'NOT running'}; 127.0.0.1:{FRONT_PORTS[0]} SOCKS5, "
+          f":{FRONT_PORTS[1]} HTTP, :{FRONT_PORTS[2]} ground fetch")
+    if st:
+        dm = st.get("direct_ms")
+        route = st.get("socks_http_route")
+        print(f"  checked      {st.get('updated_at')}; internet exit {st.get('exit') or '?'}; direct "
+              f"{f'{dm:.0f} ms' if dm else 'n/a'}")
+        print(f"  routes       SOCKS5/HTTP: {'direct (relays skipped)' if route == 'direct' else 'relay ' + str(route)}; "
+              f"ground fetch: relay {st.get('active') or '-'}")
+    for s in DUAL_SLOTS:
+        ss, x = slot_session(s), (st.get("slots") or {}).get(s, {})
+        if not ss:
+            print(f"  relay {s}      none")
+            continue
+        g, k = x.get("gate_ms"), x.get("socks_ms")
+        print(f"  relay {s}      {ss['region']} {ss.get('public_ip')}:{ss['port']}, client "
+              f"{'up' if slot_client_running(s) else 'DOWN'}, gate {f'{g:.0f} ms' if g else 'n/a'}, socks "
+              f"{f'{k:.0f} ms' if k else 'n/a'}, expires {ss['expires_at']}" + ("  <- active" if st.get("active") == s else ""))
+    fb = st.get("fallback") or {}
+    if fb.get("rebuilding"):
+        print(f"  fallback     rebuilding relay {fb['rebuilding']}")
+    elif fb.get("target"):
+        print(f"  fallback     {fb['target']} is faster than both relays ({fb.get('waited_min')} min of the wait)")
+    for e in (st.get("events") or [])[-8:]:
+        print(f"  event        {e}")
+
+
+def cmd_dual(a) -> None:
+    if SLOT != "a":
+        raise Fail("dual mode manages relays a and b itself; do not give --slot")
+    if a.action == "watch":
+        asyncio.run(dual_watch(a))
+        return
+    if a.action == "status":
+        dual_status()
+        return
+    _lock = acquire_lock(f"dual {a.action}", front_dir() / ".lock")  # noqa: F841 - held until exit
+    if a.action == "up":
+        dual_up(a)
+    else:
+        dual_down(a)
+
+
+def cmd_plan(a) -> None:
+    require_session()
+    validate_aws()
+    tf_init()
+    tf_run(["plan", "-input=false", "-no-color", "-lock-timeout=60s", f"-var-file={sp('tfvars.json')}"], "plan")
+
+
 # --------------------------------------------------------------------------- CLI
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="satmuxctl", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--profile", help="AWS profile (sets AWS_PROFILE for aws and terraform)")
+    p.add_argument("--slot", default="a", help="relay slot: a (default, .state/) or another name (.state/slots/NAME/)")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
 
     up = sub.add_parser("up", help="provision a relay and start the local client (or resume a session)")
@@ -1845,6 +2433,9 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--bind-interface", help="re-detect (auto), none, or an interface name")
     cl.add_argument("--rotate-mb", type=float, help="replace an idle carrier after this many MB (0 = never)")
     cl.add_argument("--rotate-min", type=float, help="replace an idle carrier after this many minutes (0 = never)")
+    cl.add_argument("--socks-port", type=int, help="move the local SOCKS5 port")
+    cl.add_argument("--http-port", type=int, help="move the local HTTP proxy port")
+    cl.add_argument("--fast-port", type=int, help="move the local ground-fetch port")
     cl.set_defaults(func=cmd_client)
 
     px = sub.add_parser("proxy", help="macOS system proxy + git/gh integration (upstream satmux-macos)")
@@ -1872,6 +2463,24 @@ def build_parser() -> argparse.ArgumentParser:
     sh.add_argument("command", nargs=argparse.REMAINDER)
     sh.set_defaults(func=cmd_ssh)
 
+    du = sub.add_parser("dual", help="two relays and a local front that uses the faster one (watcher + fallback)")
+    du.add_argument("action", choices=["up", "down", "status", "watch"])
+    du.add_argument("--region", action="append", help="Region for each new relay, in slot order a, b (repeat)")
+    du.add_argument("--ttl", default="16h", help="TTL of each new relay (default 16h)")
+    du.add_argument("--interval", type=float, default=30.0, help="seconds between checks (default 30)")
+    du.add_argument("--margin", type=float, default=60.0, help="ms a relay must win by, twice, to take over (default 60)")
+    du.add_argument("--direct-margin", type=float, default=150.0,
+                    help="ms the relay must lose to direct by, twice, before SOCKS5/HTTP go direct (default 150)")
+    du.add_argument("--fallback-margin", type=float, default=80.0,
+                    help="ms a new Region must beat both relays by for a rebuild (default 80)")
+    du.add_argument("--fallback-wait", type=float, default=10.0,
+                    help="minutes a new Region must keep winning before the rebuild (default 10)")
+    du.add_argument("--no-fallback", action="store_true", help="never rebuild a relay in a new Region")
+    du.set_defaults(func=cmd_dual)
+
+    pl = sub.add_parser("plan", help="show the Terraform plan of the session (read-only)")
+    pl.set_defaults(func=cmd_plan)
+
     rs = sub.add_parser("resolve", help="show the Region for a location (offline)")
     rs.add_argument("location")
     rs.set_defaults(func=cmd_resolve)
@@ -1880,6 +2489,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     a = build_parser().parse_args(argv)
+    global STATE_DIR, SLOT
+    if not SLOT_RE.match(a.slot):
+        print(f"satmuxctl: error: bad slot name '{a.slot}'", file=sys.stderr)
+        return 2
+    SLOT, STATE_DIR = a.slot, slot_dir(a.slot)
     if a.profile:
         os.environ["AWS_PROFILE"] = a.profile
     try:

@@ -268,6 +268,65 @@ class PingParsing(unittest.TestCase):
         self.assertIsNone(smc.parse_ping_avg("100% packet loss"))
 
 
+class Dual(unittest.TestCase):
+    @staticmethod
+    def step(sel, **probes):
+        for key, ms in probes.items():
+            sel.add(key.replace("_", ":"), ms)
+        return sel.decide(("a", "b"))
+
+    def test_slot_dir_and_names(self):
+        self.assertEqual(smc.slot_dir("a"), smc.STATE_ROOT)
+        self.assertEqual(smc.slot_dir("b"), smc.STATE_ROOT / "slots" / "b")
+        self.assertTrue(smc.SLOT_RE.match("b"))
+        self.assertFalse(smc.SLOT_RE.match("../x"))
+
+    def test_parse_colo(self):
+        self.assertEqual(smc.parse_colo("fl=29f\nh=www.cloudflare.com\ncolo=PER\nhttp=http/1.1\n"), "PER")
+        self.assertIsNone(smc.parse_colo("no trace here"))
+
+    def test_relay_switch_needs_two_checks(self):
+        sel = smc.Selector(margin_ms=60, direct_margin_ms=150, window=1)
+        common = dict(socks_a=1500, socks_b=1500, direct=1500)
+        ev = self.step(sel, gate_a=700, gate_b=900, **common)
+        self.assertEqual(sel.active, "a")
+        self.assertIn("first choice", ev[0])
+        self.step(sel, gate_a=700, gate_b=600, **common)
+        self.assertEqual(sel.active, "a")  # one win is not enough
+        ev = self.step(sel, gate_a=700, gate_b=600, **common)
+        self.assertEqual(sel.active, "b")
+        self.assertIn("100 ms faster", ev[0])
+
+    def test_failing_relay_is_dropped_at_once(self):
+        sel = smc.Selector()
+        self.step(sel, gate_a=700, gate_b=900, socks_a=1500, socks_b=1500, direct=1500)
+        self.step(sel, gate_a=None, gate_b=900, socks_a=None, socks_b=1500, direct=1500)
+        self.assertEqual(sel.active, "a")  # one failure is not enough
+        ev = self.step(sel, gate_a=None, gate_b=900, socks_a=None, socks_b=1500, direct=1500)
+        self.assertEqual(sel.active, "b")
+        self.assertIn("fails", ev[0])
+
+    def test_direct_when_the_relay_is_slower(self):
+        sel = smc.Selector(margin_ms=60, direct_margin_ms=150, window=1)
+        self.step(sel, gate_a=700, gate_b=None, socks_a=1500, direct=1500)
+        self.assertFalse(sel.direct)
+        self.step(sel, gate_a=700, socks_a=1800, direct=1500)
+        self.assertFalse(sel.direct)  # 300 ms slower once
+        ev = self.step(sel, gate_a=700, socks_a=1800, direct=1500)
+        self.assertTrue(sel.direct)
+        self.assertIn("go direct", ev[0])
+        self.step(sel, gate_a=700, socks_a=1510, direct=1500)
+        ev = self.step(sel, gate_a=700, socks_a=1510, direct=1500)
+        self.assertFalse(sel.direct)
+        self.assertIn("again", ev[0])
+
+    def test_no_relay_means_direct(self):
+        sel = smc.Selector(window=1)
+        self.step(sel, gate_a=None, gate_b=None, direct=1500)
+        self.assertTrue(sel.direct)
+        self.assertIsNone(sel.active)
+
+
 class StateParsing(unittest.TestCase):
     def test_state_resources(self):
         import tempfile
