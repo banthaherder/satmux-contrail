@@ -259,6 +259,15 @@ class Handshake(unittest.TestCase):
         self.assertEqual(smc.satmux_handshake("127.0.0.1", self.port, self.psk, timeout=3)[0], "unreachable")
 
 
+class PingParsing(unittest.TestCase):
+    def test_macos_and_linux(self):
+        mac = "round-trip min/avg/max/stddev = 679.269/681.490/685.728/2.998 ms"
+        linux = "rtt min/avg/max/mdev = 10.123/11.456/12.789/0.500 ms"
+        self.assertAlmostEqual(smc.parse_ping_avg(mac), 681.49)
+        self.assertAlmostEqual(smc.parse_ping_avg(linux), 11.456)
+        self.assertIsNone(smc.parse_ping_avg("100% packet loss"))
+
+
 class StateParsing(unittest.TestCase):
     def test_state_resources(self):
         import tempfile

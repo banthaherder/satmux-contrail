@@ -5,8 +5,8 @@ flights. Like a contrail, it is there for one flight only. One command creates t
 the local client. One command stops the client and deletes the relay. If you forget, the relay deletes
 itself at the end of its TTL.
 
-satmux is by [Th0rgal](https://github.com/Th0rgal). This project is a wrapper that deploys and controls
-it. See [Credits](#credits).
+satmux is by Thomas Marchand ([Th0rgal](https://github.com/Th0rgal)). This project is a wrapper that
+deploys and controls it. See [Credits](#credits).
 
 This is a proof of concept, and it is not a VPN. Read [Security](#security) before you send sensitive
 traffic through it.
@@ -158,6 +158,7 @@ vendor/satmux/bin/satmux-get https://example.com/file.tar.gz   # parallel range 
 | `test` | Runs 13 checks: proxies, loopback listeners, PSK, wrong PSK, SSRF guard, BBR, file modes. |
 | `benchmark` | Compares direct, SOCKS5, HTTP CONNECT and ground fetch. Saves `results/bench-*.json`. |
 | `benchmark --upstream` | Runs the upstream `bin/satmux-bench`. |
+| `benchmark --quick` | Loads 6 sites at the same time: direct, SOCKS5 and ground fetch, with bars. Good for screenshots. |
 | `benchmark-regions` | Finds the egress and ranks Regions. Makes no cloud resources. |
 | `client start/stop/restart/status` | Controls the local client only. |
 | `refresh-firewall` | Finds your public IP again and updates the SSH rule. |
@@ -379,10 +380,14 @@ vendor/satmux/             upstream checkout at the pinned commit (not in Git)
 
 ## Credits
 
-- [satmux](https://github.com/Th0rgal/satmux) is by [Th0rgal](https://github.com/Th0rgal), with the MIT
-  license. satmux keeps the warm carrier connections, opens streams in 0 RTT and does the ground fetch.
+- [satmux](https://github.com/Th0rgal/satmux) is by Thomas Marchand ([Th0rgal](https://github.com/Th0rgal)),
+  with the MIT license. satmux keeps the warm carrier connections, opens streams in 0 RTT and does the ground fetch.
 - This repository does not contain the satmux code. `satmuxctl` clones satmux at a pinned commit and
   runs it without changes on the relay and on the laptop.
 - `satmuxctl test` and the unit tests have their own small implementation of the satmux carrier
   handshake, to check the relay.
 - The inflight measurements in the satmux README were the start point for this project.
+
+## License
+
+MIT. See [LICENSE](LICENSE). satmux has its own MIT license.

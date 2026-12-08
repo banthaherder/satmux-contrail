@@ -60,7 +60,18 @@ BENCH_TARGETS = [
     ("PyPI JSON", "https://pypi.org/pypi/httpx/json"),
     ("Hacker News", "https://news.ycombinator.com/"),
     ("Cloudflare trace", "https://www.cloudflare.com/cdn-cgi/trace"),
-    ("2 MB download", "https://speed.cloudflare.com/__down?bytes=2000000"),
+    # A 1.95 MB .tar.gz: zlib cannot make it smaller, so ground fetch gets no false speed.
+    # (speed.cloudflare.com/__down sends ASCII zeros, which zlib makes almost zero bytes.)
+    ("2 MB download", "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz"),
+]
+# 'benchmark --quick' uses the same 6 sites as upstream bin/satmux-bench, so results compare.
+QUICK_TARGETS = [
+    ("GitHub Repo", "https://github.com/leanprover/lean4"),
+    ("GitHub API", "https://api.github.com/repos/torvalds/linux"),
+    ("Hacker News", "https://news.ycombinator.com/"),
+    ("MDN Docs", "https://developer.mozilla.org/en-US/"),
+    ("Cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
+    ("PyPI JSON API", "https://pypi.org/pypi/httpx/json"),
 ]
 
 
@@ -1393,6 +1404,110 @@ def bench_once(mode: str, url: str, s: dict, iface: Optional[str], timeout: int)
     return {"ok": True, "code": int(parts[0]), "ttfb": float(parts[1]), "total": float(parts[2]), "bytes": int(float(parts[3]))}
 
 
+def _ansi(code: str) -> str:
+    return code if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else ""
+
+
+def parse_ping_avg(text: str) -> Optional[float]:
+    """Average RTT in ms from the summary line of macOS or Linux ping."""
+    m = re.search(r"= [\d.]+/([\d.]+)/", text)
+    return float(m.group(1)) if m else None
+
+
+def measure_rtt(iface: Optional[str]) -> Optional[float]:
+    cmd = ["ping", "-c", "4", "-i", "0.5"]
+    if iface:
+        cmd += ["-b", iface] if sys.platform == "darwin" else ["-I", iface]
+    try:
+        return parse_ping_avg(run([*cmd, "1.1.1.1"], check=False, timeout=20).stdout)
+    except Fail:
+        return None
+
+
+def quick_bench(s: dict, repeat: int, timeout: int = 20) -> None:
+    """6 sites at the same time for each mode, like upstream bin/satmux-bench, with measured labels."""
+    B, D, G, R = _ansi("\033[1m"), _ansi("\033[2m"), _ansi("\033[38;5;244m"), _ansi("\033[0m")
+    col = {"direct": _ansi("\033[38;5;203m"), "socks5": _ansi("\033[38;5;117m"), "ground": _ansi("\033[38;5;84m")}
+    head = {"direct": ("DIRECT (CABIN WI-FI)", "no relay"), "socks5": ("SATMUX SOCKS5", "TLS end to end"),
+            "ground": ("SATMUX GROUND FETCH", "TLS ends on the relay")}
+    order = ["direct", "socks5", "ground"]
+    iface = s.get("bind_interface")
+    try:
+        eg = detect_egress(iface)
+    except (OSError, ValueError):
+        eg = {}
+    asn, _, oname = (eg.get("org") or "").partition(" ")
+    oname = re.sub(r"[,.\s]+(corporation|corp|incorporated|inc|llc|ltd|limited|co|gmbh|plc)\.?$", "",
+                   oname.title(), flags=re.I)
+    if len(oname) > 30:
+        oname = oname[:30].rsplit(" ", 1)[0]
+    provider = f"{oname} ({asn})" if oname else "unknown provider"
+    exit_at = ", ".join(x for x in (eg.get("city"), eg.get("country")) if x) or "unknown"
+    rtt = measure_rtt(iface)
+    city = load_json("regions.json")["regions"].get(s["region"], {}).get("city", s["region"])
+    hourly = s["price"]["monthly_usd"] / 744
+    bbr = " · BBR" if (s.get("server") or {}).get("bbr") == "active" else ""
+    rule = G + "─" * 94 + R
+    print(f"\n  {B}✈  satmux-contrail · inflight benchmark · {len(QUICK_TARGETS)} sites at the same time{R}")
+    print(f"  {D}Wi-Fi   {provider} · internet exit {exit_at} · RTT {f'{rtt:.0f} ms' if rtt else 'n/a'} (ping 1.1.1.1){R}")
+    print(f"  {D}Relay   AWS Lightsail {city} ({s['region']}) · {s['bundle_id']} · ${hourly:.4f}/h · "
+          f"{s['carriers']} carriers{bbr}{R}")
+    print(f"  {rule}")
+    rows, bursts = [], []
+    for rnd in range(1, repeat + 1):
+        for mode in ("ground", "socks5", "direct"):
+            if sys.stdout.isatty():
+                sys.stdout.write(f"  {D}round {rnd}/{repeat}: {mode} ...{R}   \r")
+                sys.stdout.flush()
+            t0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(QUICK_TARGETS)) as ex:
+                res = list(ex.map(lambda t: bench_once(mode, t[1], s, iface, timeout), QUICK_TARGETS))
+            wall = time.monotonic() - t0
+            for (label, _), r in zip(QUICK_TARGETS, res):
+                r.update(mode=mode, target=label, round=rnd)
+                rows.append(r)
+            bursts.append({"mode": mode, "round": rnd, "wall_s": round(wall, 3), "failed": sum(not r["ok"] for r in res)})
+    if sys.stdout.isatty():
+        sys.stdout.write(" " * 60 + "\r")
+
+    def cell(mode: str, label: str) -> Optional[float]:
+        ok = [r["total"] for r in rows if r["mode"] == mode and r["target"] == label and r["ok"]]
+        return statistics.median(ok) if ok else None
+
+    vals = {(m, label): cell(m, label) for m in order for label, _ in QUICK_TARGETS}
+    vmax = max([v for v in vals.values() if v] + [1.0])
+    print(f"\n  {B}{'SITE':<16}" + "".join(f"{head[m][0]:<26}" for m in order) + R)
+    print(f"  {D}{'':<16}" + "".join(f"{head[m][1]:<26}" for m in order) + R)
+    for label, _ in QUICK_TARGETS:
+        line, d = f"  {label:<16}", vals[("direct", label)]
+        for m in order:
+            v = vals[(m, label)]
+            if v is None:
+                line += f"{col[m]}{'FAILED':<26}{R}"
+                continue
+            n = max(1, min(10, round(v / vmax * 10)))
+            txt = f"{v:5.2f}s" + (f" {d / v:.1f}×" if m != "direct" and d else "")
+            line += f"{col[m]}{'█' * n}{G}{'░' * (10 - n)}{R} {col[m]}{txt:<15}{R}"
+        print(line)
+    print(f"  {rule}")
+    bmed = {m: statistics.median(b["wall_s"] for b in bursts if b["mode"] == m) for m in order}
+    bfail = {m: sum(b["failed"] for b in bursts if b["mode"] == m) for m in order}
+    line = f"  {B}{'Burst (median)':<16}{R}"
+    for m in order:
+        txt = f"{bmed[m]:.2f}s" + (f" {bmed['direct'] / bmed[m]:.1f}×" if m != "direct" else "")
+        line += f"{B}{col[m]}{txt + f'  {bfail[m]}/{len(QUICK_TARGETS) * repeat} failed':<26}{R}"
+    print(line)
+    kb = sum(r.get("bytes", 0) for r in rows if r["mode"] == "direct" and r["round"] == 1 and r["ok"]) / 1024
+    print(f"  {D}{'':<16}{kb:.0f} KB per burst · {repeat} round{'s' if repeat != 1 else ''}, one burst at a time · "
+          f"times are medians{R}\n")
+    RESULTS_DIR.mkdir(exist_ok=True)
+    out = RESULTS_DIR / f"quick-{utcnow():%Y%m%dT%H%M%SZ}.json"
+    out.write_text(json.dumps({"provider": provider, "egress": exit_at, "rtt_ms": rtt, "region": s["region"],
+                               "bundle_id": s["bundle_id"], "hourly_usd": round(hourly, 4), "carriers": s["carriers"],
+                               "repeat": repeat, "bursts": bursts, "rows": rows}, indent=2))
+    print(f"  {D}Saved {out.relative_to(ROOT)}{R}")
+
+
 def cmd_benchmark(a) -> None:
     s = require_session()
     if not client_pid():
@@ -1402,6 +1517,9 @@ def cmd_benchmark(a) -> None:
         run_cp = subprocess.run([str(VENDOR_DIR / "bin" / "satmux-bench")])
         if run_cp.returncode:
             warn(f"upstream satmux-bench exited {run_cp.returncode}")
+        return
+    if a.quick:
+        quick_bench(s, a.repeat)
         return
     iface = s.get("bind_interface")
     modes = ["direct", "socks5", "connect", "ground"]
@@ -1642,6 +1760,8 @@ def build_parser() -> argparse.ArgumentParser:
     bm.add_argument("--repeat", type=int, default=2)
     bm.add_argument("--timeout", type=int, default=45)
     bm.add_argument("--upstream", action="store_true", help="run upstream bin/satmux-bench instead")
+    bm.add_argument("--quick", action="store_true",
+                    help="6 sites at the same time: direct vs SOCKS5 vs ground fetch, with bars (for screenshots)")
     bm.set_defaults(func=cmd_benchmark)
 
     br = sub.add_parser("benchmark-regions", help="detect the egress and rank candidate Regions (no provisioning)")
