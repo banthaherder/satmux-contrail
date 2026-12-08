@@ -20,13 +20,15 @@ Setup:
   upstream commit `2922ebb`.
 - Client: a macOS laptop, with the carriers through Wi-Fi and no full-tunnel VPN.
 - "Direct" is `curl` through the cabin Wi-Fi, with the system DNS.
+- All runs on this page used Hacker News as one of the sites. It sometimes answered HTTP 503 to the
+  relay, so the tool now uses Python Docs.
 
 ### Quick benchmark
 
 `satmuxctl benchmark --quick` loads the 6 sites of upstream `bin/satmux-bench` at the same time. It
 does this for each mode, one mode after the other.
 
-![satmux-contrail quick benchmark: direct 2.80 s, SOCKS5 2.27 s, ground fetch 1.36 s for 6 sites](img/quick-benchmark.png)
+![satmux-contrail quick benchmark, 5 rounds: direct 2.34 s, SOCKS5 2.41 s, ground fetch 1.35 s for 6 sites](img/quick-benchmark.png)
 
 Time to load the 6 sites at the same time, in the sequence of the runs (median of the rounds):
 
@@ -35,8 +37,8 @@ Time to load the 6 sites at the same time, in the sequence of the runs (median o
 | 1 | upstream `bin/satmux-bench` | not measured | 2.75 s | not measured | 2.12 s (1.3 times) | 0 |
 | 2 | upstream `bin/satmux-bench` | not measured | 2.54 s | not measured | 1.32 s (1.9 times) | 0 |
 | 3 | `--quick`, 1 round | 709 ms | 2.33 s | 3.57 s (0.7 times) | 1.66 s (1.4 times) | 0 |
-| 4 | `--quick`, 2 rounds (screenshot) | 947 ms | 2.80 s | 2.27 s (1.2 times) | 1.36 s (2.1 times) | 0 |
-| 5 | `--quick`, 5 rounds | 744 ms | 2.34 s | 2.41 s (1.0 times) | 1.35 s (1.7 times) | 0 |
+| 4 | `--quick`, 2 rounds | 947 ms | 2.80 s | 2.27 s (1.2 times) | 1.36 s (2.1 times) | 0 |
+| 5 | `--quick`, 5 rounds (screenshot) | 744 ms | 2.34 s | 2.41 s (1.0 times) | 1.35 s (1.7 times) | 0 |
 
 The five runs were in 43 minutes.
 
@@ -93,6 +95,16 @@ Results:
 - Large download: satmux did not make it faster in a stable way. SOCKS5 and HTTP CONNECT were
   slower than direct in both rounds. Ground fetch was the fastest mode in round 1 and slow in round 2.
 - All modes were slower in round 2. The link changes during a flight, so use more rounds.
+
+Large downloads, more data:
+
+- A second full run gave the same result. Through satmux, the 1.9 MB file came down at 1.0 to 1.3
+  Mbit/s in all modes, against 2.6 to 3.8 Mbit/s direct.
+- Upstream `bin/satmux-get` splits a download into 8 streams. It got 2.4 Mbit/s, against 2.7 Mbit/s
+  direct at the same time.
+- Thus one satmux stream is slow, and parallel streams come close to direct, but they are not faster.
+  The cause is not known. A possible cause: the cabin network limits each long connection on a port
+  that is not 443.
 
 <details>
 <summary>All 40 requests</summary>

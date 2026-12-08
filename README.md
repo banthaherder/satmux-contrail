@@ -5,12 +5,11 @@ flights. Like a contrail, it is there for one flight only. One command creates t
 the local client. One command stops the client and deletes the relay. If you forget, the relay deletes
 itself at the end of its TTL.
 
-![satmux-contrail quick benchmark on a flight: direct 2.80 s, SOCKS5 2.27 s, ground fetch 1.36 s for 6 sites](docs/img/quick-benchmark.png)
+![satmux-contrail quick benchmark on a flight, 5 rounds: direct 2.34 s, SOCKS5 2.41 s, ground fetch 1.35 s for 6 sites](docs/img/quick-benchmark.png)
 
-Measured on a flight with Intelsat Wi-Fi: ground fetch loaded 6 sites 2.1 times faster than direct.
-SOCKS5 keeps TLS end to end. It was 1.2 times faster in this run, but 1.0 times in a longer run of 5
-rounds, so it is about as fast as direct. A 1.9 MB download was not faster in a stable way. See
-[Benchmarks](docs/benchmarks.md).
+Measured on a flight with Intelsat Wi-Fi, in 5 rounds: ground fetch loaded 6 sites 1.7 times faster
+than direct. SOCKS5 keeps TLS end to end, and it was about as fast as direct (1.0 times). Large
+downloads were slower through satmux. See [Benchmarks](docs/benchmarks.md).
 
 satmux is by Thomas Marchand ([Th0rgal](https://github.com/Th0rgal)). This project is a wrapper that
 deploys and controls it. See [Credits](#credits).
@@ -376,6 +375,9 @@ vendor/satmux/             upstream checkout at the pinned commit (not in Git)
 ## Follow-ups
 
 - Do the ground test in [Status](#status). Add the results of each new flight to [Benchmarks](docs/benchmarks.md).
+- Test the relay on port 443 (`up --port 443`). On flight 2, one satmux stream was slow and direct
+  HTTPS was not. The cabin network can treat port 443 in a different way.
+- Add a large-download test with parallel streams (upstream `bin/satmux-get`) to `satmuxctl benchmark`.
 - Add a `move` command. When the egress changes, it destroys the relay and makes a new one in the best Region.
 - Add the private IPv4 ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) to `IPAddressDeny` in the
   unit. Now an authenticated stream can open private addresses, for example other Lightsail instances

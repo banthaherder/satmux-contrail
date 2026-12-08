@@ -58,17 +58,18 @@ AWS_REGION_RE = re.compile(r"^[a-z]{2}(-gov)?-[a-z]+-\d+$")
 BENCH_TARGETS = [
     ("GitHub API", "https://api.github.com/repos/torvalds/linux"),
     ("PyPI JSON", "https://pypi.org/pypi/httpx/json"),
-    ("Hacker News", "https://news.ycombinator.com/"),
+    ("Python Docs", "https://docs.python.org/3/"),
     ("Cloudflare trace", "https://www.cloudflare.com/cdn-cgi/trace"),
     # A 1.95 MB .tar.gz: zlib cannot make it smaller, so ground fetch gets no false speed.
     # (speed.cloudflare.com/__down sends ASCII zeros, which zlib makes almost zero bytes.)
     ("2 MB download", "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz"),
 ]
-# 'benchmark --quick' uses the same 6 sites as upstream bin/satmux-bench, so results compare.
+# 'benchmark --quick' uses the 6 sites of upstream bin/satmux-bench, except Hacker News: it sometimes
+# answers HTTP 503 to requests from the relay (a cloud IP). Python Docs replaces it.
 QUICK_TARGETS = [
     ("GitHub Repo", "https://github.com/leanprover/lean4"),
     ("GitHub API", "https://api.github.com/repos/torvalds/linux"),
-    ("Hacker News", "https://news.ycombinator.com/"),
+    ("Python Docs", "https://docs.python.org/3/"),
     ("MDN Docs", "https://developer.mozilla.org/en-US/"),
     ("Cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
     ("PyPI JSON API", "https://pypi.org/pypi/httpx/json"),
