@@ -11,36 +11,50 @@ Setup:
   upstream commit `2922ebb`.
 - Client: a macOS laptop, with the carriers through Wi-Fi and no full-tunnel VPN.
 - "Direct" is `curl` through the cabin Wi-Fi, with the system DNS.
-- One small HTTPS request from the laptop to the Sydney Region took about 690 ms.
 
-### Quick benchmark: upstream `bin/satmux-bench`
+### Quick benchmark
 
-The script sends 6 requests at the same time through ground fetch (port 8081). Then it sends the
-same 6 requests direct.
+`satmuxctl benchmark --quick` loads the 6 sites of upstream `bin/satmux-bench` at the same time. It
+does this for each mode, one mode after the other.
 
-![satmux-bench output: direct 2.54 s, ground fetch 1.32 s, 1.9 times faster](img/satmux-bench-flight2.png)
+![satmux-contrail quick benchmark: direct 2.80 s, SOCKS5 2.27 s, ground fetch 1.36 s for 6 sites](img/quick-benchmark.png)
 
-The header and footer text ("Inmarsat GX Ka-band", "$0.03/h EU VM") are fixed strings in the
-upstream script. They do not describe this test.
+Time to load the 6 sites at the same time, in the sequence of the runs (median of the rounds):
 
-| Run | Direct (6 sites) | Ground fetch (6 sites) | Speedup | TTFB change | Failures |
+| Run | Tool | RTT (ping) | Direct | SOCKS5 | Ground fetch | Failures |
+|---|---|---|---|---|---|---|
+| 1 | upstream `bin/satmux-bench` | not measured | 2.75 s | not measured | 2.12 s (1.3 times) | 0 |
+| 2 | upstream `bin/satmux-bench` | not measured | 2.54 s | not measured | 1.32 s (1.9 times) | 0 |
+| 3 | `--quick`, 1 round | 709 ms | 2.33 s | 3.57 s (0.7 times) | 1.66 s (1.4 times) | 0 |
+| 4 | `--quick`, 2 rounds (screenshot) | 947 ms | 2.80 s | 2.27 s (1.2 times) | 1.36 s (2.1 times) | 0 |
+
+The four runs were in 27 minutes.
+
+What the results show:
+
+- Ground fetch was faster than direct in all four runs, 1.3 to 2.1 times. The relay does DNS, TCP,
+  TLS and HTTP on the ground, so each request needs one satellite round trip. TLS ends on the
+  relay, so do not use ground fetch for logins.
+- SOCKS5 keeps TLS end to end, so it is the mode for browsers, apps and logins. Its result changed
+  from run to run, from 0.7 to 1.2 times the direct speed. The laptop still does the TLS handshake
+  with each site across the satellite. Thus a new connection needs about two satellite round trips,
+  the same as direct.
+- No request failed in any mode. The cabin proxy on this flight did not drop connections, so the
+  reliability gain that upstream reports did not show here.
+- In run 4 the link was slower (RTT 947 ms against 709 ms), and both satmux modes gained more
+  against direct. This is one observation only.
+
+### Full benchmark
+
+`satmuxctl benchmark` sends one request at a time: 4 targets, 4 modes and 2 rounds. Each
+value is the median of 8 requests:
+
+| Mode | TLS | Success | Median TTFB | Median total | Against direct |
 |---|---|---|---|---|---|
-| 1 | 2.75 s | 2.12 s | 1.3 times | -16% | none |
-| 2 (screenshot) | 2.54 s | 1.32 s | 1.9 times | -44% | none |
-
-The two runs were 7 minutes apart. The difference shows how much the link changes.
-
-### Full benchmark: `satmuxctl benchmark`
-
-5 targets, 4 modes and 2 rounds, with one request at a time.
-Each value is the median of 10 requests:
-
-| Mode | TLS | Success | Median TTFB | Median total | 2 MB download |
-|---|---|---|---|---|---|
-| Direct | end to end | 10/10 | 1.76 s | 1.99 s | 5.2 Mbit/s |
-| SOCKS5 | end to end | 10/10 | 1.73 s | 2.40 s | 5.8 Mbit/s |
-| HTTP CONNECT | end to end | 10/10 | 1.95 s | 2.23 s | 6.5 Mbit/s |
-| Ground fetch | ends on the relay | 10/10 | 0.80 s | 0.83 s | 15.2 Mbit/s (see the note) |
+| Direct | end to end | 8/8 | 1.76 s | 1.77 s | 1.0 times |
+| SOCKS5 | end to end | 8/8 | 2.11 s | 2.26 s | 0.8 times |
+| HTTP CONNECT | end to end | 8/8 | 2.08 s | 2.14 s | 0.8 times |
+| Ground fetch | ends on the relay | 8/8 | 0.78 s | 0.79 s | 2.2 times |
 
 Median total time for each target, in seconds:
 
@@ -50,23 +64,12 @@ Median total time for each target, in seconds:
 | PyPI JSON | 1.65 | 1.52 | 1.57 | 0.77 |
 | Hacker News | 2.52 | 2.71 | 2.10 | 1.40 |
 | Cloudflare trace | 1.84 | 1.90 | 2.53 | 0.74 |
-| 2 MB download | 3.29 | 2.80 | 2.49 | 1.11 |
 
-Results:
-
-- Ground fetch was the fastest mode. Its median was 0.83 s, against
-  1.99 s direct (2.4 times faster). It needs one satellite round trip,
-  because the relay does DNS, TCP, TLS and HTTP on the ground.
-- SOCKS5 and HTTP CONNECT keep TLS end to end. Browsers that use the SOCKS5 proxy use this path.
-  On this flight, these two modes were not faster than direct for small requests. On the 2 MB
-  download, they were 12% and 25% faster.
-- The 2 MB test file contains only the character `0`, so zlib makes it very small. That is why
-  ground fetch shows 15.2 Mbit/s, much more than the other modes. Files that are
-  already compressed (zip, video, images) do not get this gain.
-- A sample of two rounds is small. Use `--repeat 5` for a stronger result.
+This run also had a 2 MB download. Its test file was compressible, so it did not measure the link,
+and it is not in these tables. The tool now uses a `.tar.gz` file.
 
 <details>
-<summary>All 40 requests</summary>
+<summary>All 32 requests</summary>
 
 ```text
 round 1 GitHub API        direct     1.54s ttfb  1.53s       5 KB
@@ -85,10 +88,6 @@ round 1 Cloudflare trace  direct     1.56s ttfb  1.56s       0 KB
 round 1 Cloudflare trace  socks5     2.39s ttfb  2.37s       0 KB
 round 1 Cloudflare trace  connect    3.00s ttfb  3.00s       0 KB
 round 1 Cloudflare trace  ground     0.78s ttfb  0.78s       0 KB
-round 1 2 MB download     direct     4.12s ttfb  2.54s    1953 KB
-round 1 2 MB download     socks5     3.20s ttfb  1.62s    1953 KB
-round 1 2 MB download     connect    2.75s ttfb  1.47s    1953 KB
-round 1 2 MB download     ground     0.86s ttfb  0.81s    1953 KB
 round 2 GitHub API        direct     1.86s ttfb  1.86s       5 KB
 round 2 GitHub API        socks5     2.61s ttfb  2.61s       5 KB
 round 2 GitHub API        connect    2.67s ttfb  2.67s       5 KB
@@ -105,10 +104,6 @@ round 2 Cloudflare trace  direct     2.11s ttfb  2.11s       0 KB
 round 2 Cloudflare trace  socks5     1.41s ttfb  1.41s       0 KB
 round 2 Cloudflare trace  connect    2.06s ttfb  2.06s       0 KB
 round 2 Cloudflare trace  ground     0.70s ttfb  0.70s       0 KB
-round 2 2 MB download     direct     2.46s ttfb  1.59s    1953 KB
-round 2 2 MB download     socks5     2.40s ttfb  1.47s    1953 KB
-round 2 2 MB download     connect    2.23s ttfb  1.42s    1953 KB
-round 2 2 MB download     ground     1.36s ttfb  1.32s    1953 KB
 ```
 
 </details>

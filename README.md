@@ -5,6 +5,12 @@ flights. Like a contrail, it is there for one flight only. One command creates t
 the local client. One command stops the client and deletes the relay. If you forget, the relay deletes
 itself at the end of its TTL.
 
+![satmux-contrail quick benchmark on a flight: direct 2.80 s, SOCKS5 2.27 s, ground fetch 1.36 s for 6 sites](docs/img/quick-benchmark.png)
+
+Measured on a flight with Intelsat Wi-Fi: ground fetch loaded 6 sites 2.1 times faster than direct.
+SOCKS5 keeps TLS end to end. It was 1.2 times faster in this run, but 0.7 to 1.2 times in other runs
+on the same flight, so its gain is small. See [Benchmarks](docs/benchmarks.md).
+
 satmux is by Thomas Marchand ([Th0rgal](https://github.com/Th0rgal)). This project is a wrapper that
 deploys and controls it. See [Credits](#credits).
 
@@ -24,8 +30,8 @@ Tests in December 2026 on two flights with Intelsat (AS22351) Wi-Fi:
 | `satmuxctl test` | 13/13 checks pass on two relays. |
 | `satmuxctl benchmark-regions`, `status`, `resolve`, `cleanup` (scan) | Done. |
 | TTL order (schedule before the instance on create, after it on destroy) | Done. |
-| Upstream `bin/satmux-bench` (6 sites at the same time, Sydney relay) | 1.3 and 1.9 times faster than direct in two runs. No failures. See [Benchmarks](docs/benchmarks.md). |
-| `satmuxctl benchmark` (Sydney relay) | Ground fetch 2.4 times faster than direct. SOCKS5 and HTTP CONNECT not faster for small requests. See [Benchmarks](docs/benchmarks.md). |
+| `satmuxctl benchmark --quick` and upstream `bin/satmux-bench` (Sydney relay) | Ground fetch 1.3 to 2.1 times faster than direct in 4 runs. SOCKS5 0.7 to 1.2 times. No failures. See [Benchmarks](docs/benchmarks.md). |
+| `satmuxctl benchmark` (Sydney relay, one request at a time) | Ground fetch 2.2 times faster than direct. SOCKS5 and HTTP CONNECT 0.8 times. See [Benchmarks](docs/benchmarks.md). |
 | TTL schedule deletes the instance | Not seen yet. Each session ended with `down` before its TTL. |
 | `proxy on/off`, `refresh-firewall`, `cleanup --delete` | Not done. |
 | IPv6 (`dualstack`), Linux client | Not done. |
