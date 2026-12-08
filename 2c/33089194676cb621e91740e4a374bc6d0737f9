@@ -1,0 +1,23 @@
+satmuxctl
+  s_0daddae7eb5a62::t_681ba7d06c99db 61,67-68,72
+README.md
+  s_0daddae7eb5a62::t_7090f9a3c95ea3 8,10-12,378-380
+docs/benchmarks.md
+  s_0daddae7eb5a62::t_c6b06db25aade1 23-24,31,40-41,99-108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2c33089194676cb621e91740e4a374bc6d0737f9",
+  "prompts": {},
+  "sessions": {
+    "s_0daddae7eb5a62": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "61912a9c-f4b7-448a-91dd-f82e06504b22",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Dawson Mortenson <dawson.mortenson@gmail.com>"
+    }
+  }
+}
