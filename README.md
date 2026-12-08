@@ -33,7 +33,7 @@ Tests in December 2026 on two flights with Intelsat (AS22351) Wi-Fi:
 | `satmuxctl benchmark --quick` and upstream `bin/satmux-bench` (Sydney relay) | Ground fetch 1.3 to 2.1 times faster than direct in 5 runs. SOCKS5 0.7 to 1.2 times (1.0 times in the run with 5 rounds). No failures. See [Benchmarks](docs/benchmarks.md). |
 | `satmuxctl benchmark` (Sydney relay, one request at a time) | Small requests: ground fetch 3.0 times faster than direct, SOCKS5 and HTTP CONNECT about the same. A 1.9 MB download was not faster in a stable way. See [Benchmarks](docs/benchmarks.md). |
 | TTL schedule deletes the instance | Not seen yet. Each session ended with `down` before its TTL. |
-| `proxy on/off`, `refresh-firewall`, `cleanup --delete` | Not done. |
+| `proxy on/off`, `refresh-firewall`, `extend`, `cleanup --delete` | Not done (`extend`: checked with `terraform plan` only). |
 | IPv6 (`dualstack`), Linux client | Not done. |
 
 To see the TTL schedule delete an instance, do this on the ground. It takes about 20 minutes and
@@ -168,6 +168,7 @@ vendor/satmux/bin/satmux-get https://example.com/file.tar.gz   # parallel range 
 | `benchmark-regions` | Finds the egress and ranks Regions. Makes no cloud resources. |
 | `client start/stop/restart/status` | Controls the local client only. |
 | `refresh-firewall` | Finds your public IP again and updates the SSH rule. |
+| `extend DURATION` | Adds time to the TTL, for example `extend 10h`. Terraform moves the delete schedule. The relay does not change. |
 | `cleanup [--delete]` | Finds satmux resources in all Regions that no session owns. |
 | `ssh` | Opens SSH to the relay with the session host key. |
 | `resolve LOCATION` | Shows the Region for a location. No network. |
@@ -201,6 +202,11 @@ path to a Lightsail instance.
 `satmuxctl` gets the Lightsail Regions, bundles, blueprints and zones from the API. Some opt-in
 Regions (`ap-east-1`, `ap-southeast-3`, `ap-southeast-5`, `eu-south-2`) must be enabled in the account.
 Sydney and Mumbai use other bundle IDs for the same size: `nano_3_0` becomes `nano_3_2`.
+
+On a long flight, the egress can move. On flight 2 it moved from Europe to Australia. Run
+`./satmuxctl benchmark-regions` from time to time, and when the connection gets slower. If its choice
+is not the Region of the relay, run `./satmuxctl down`, then `./satmuxctl up`. To keep the same relay
+for longer, run `./satmuxctl extend 6h`.
 
 ## Security
 
@@ -308,6 +314,7 @@ After the schedule runs, the key pair, the role and the completed schedule stay.
 | SSH fails after your IP changed | Run `./satmuxctl refresh-firewall`. |
 | No carriers, or the VPN changed | Run `./satmuxctl client restart --bind-interface auto`. |
 | The session expired | Run `./satmuxctl down`, then `./satmuxctl up`. |
+| The flight is longer than the TTL | Run `./satmuxctl extend 6h` before the TTL ends. |
 | `down` fails | Fix the network or the credentials, then run `./satmuxctl down` again. |
 | You lost `.state/` | Run `./satmuxctl cleanup`, then `./satmuxctl cleanup --delete`. |
 | The browser does not work after a test | Run `./satmuxctl proxy off`, or `vendor/satmux/bin/satmux-macos off`. |

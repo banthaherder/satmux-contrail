@@ -165,7 +165,7 @@ def require_session() -> dict:
     return s
 
 
-LOCKED_COMMANDS = {"up", "down", "refresh-firewall", "client", "proxy", "cleanup"}
+LOCKED_COMMANDS = {"up", "down", "refresh-firewall", "client", "proxy", "cleanup", "extend"}
 
 
 def acquire_lock(cmd: str) -> int:
@@ -584,6 +584,9 @@ def auto_select(cfg: dict, usable: set, iface: Optional[str], benchmark: bool = 
     if geo and geo not in usable:
         warn(f"{geo} (mapped from {eg.get('country')}) is not usable in this account; using the nearest Regions")
         geo = None
+    # A Region from the country table is a good guess, so a candidate must beat it by margin_ms.
+    # The nearest Region by distance is a weak guess, so then the fastest candidate wins.
+    from_table = geo is not None
     geo = geo or (near[0] if near else None)
     if not geo:
         raise Fail("could not map the egress location to a Region; use --country or --region")
@@ -591,10 +594,10 @@ def auto_select(cfg: dict, usable: set, iface: Optional[str], benchmark: bool = 
     details = {"egress": eg, "geo_region": geo, "candidates": cands}
     if not benchmark:
         return geo, "geographic mapping of the egress (benchmark skipped)", details
-    info(f"benchmarking {', '.join(cands)} ({rounds} paired rounds over the satellite path)")
+    info(f"benchmarking {', '.join(cands)} ({rounds} paired rounds)")
     probes = probe_regions(cands, iface, rounds)
     print_probe_table(probes, cfg)
-    region, reason = choose_region(geo, probes, margin_ms)
+    region, reason = choose_region(geo, probes, margin_ms if from_table else 0.0)
     details["probes"] = {r: {k: round(v[k], 1) for k in ("min_ms", "median_ms", "rel_median_ms") if k in v}
                          | {"n": v.get("n", 0)} for r, v in probes.items()}
     return region, reason, details
@@ -1627,6 +1630,30 @@ def cmd_refresh_firewall(a) -> None:
     info(f"SSH allowed from {', '.join(v['ssh_allowed_cidrs'])}; satmux port from {', '.join(v['allowed_cidrs'])}")
 
 
+def cmd_extend(a) -> None:
+    """Add time to the cloud-side TTL. Terraform moves the delete schedule; the relay does not change."""
+    s = require_session()
+    if parse_iso(s["expires_at"]) <= utcnow():
+        raise Fail(f"session {s['name']} expired at {s['expires_at']}. Run './satmuxctl down', then './satmuxctl up'")
+    try:
+        add_h = parse_duration_hours(a.duration)
+    except ValueError as e:
+        raise Fail(str(e))
+    total_h = round(float(s["ttl_hours"]) + add_h, 4)
+    if total_h > 168:
+        raise Fail(f"the TTL would be {total_h:g} h from the session start; the limit is 168 h")
+    validate_aws()
+    v = json.loads(sp("tfvars.json").read_text())
+    v["ttl_hours"] = total_h
+    write_private(sp("tfvars.json"), json.dumps(v, indent=2) + "\n")
+    tf_init()
+    tf_apply()
+    s.update(ttl_hours=total_h, expires_at=tf_outputs().get("expires_at") or s["expires_at"])
+    save_session(s)
+    info(f"session {s['name']} now expires at {s['expires_at']} (in {fmt_td(parse_iso(s['expires_at']) - utcnow())}); "
+         "the schedule deletes the instance then")
+
+
 def cmd_ssh(a) -> None:
     s = require_session()
     os.execvp("ssh", [*ssh_base(s, batch=False), *a.command])
@@ -1792,6 +1819,10 @@ def build_parser() -> argparse.ArgumentParser:
     cu = sub.add_parser("cleanup", help="find satmux resources in all Regions that no session owns")
     cu.add_argument("--delete", action="store_true", help="delete the orphans (outside Terraform)")
     cu.set_defaults(func=cmd_cleanup)
+
+    ex = sub.add_parser("extend", help="add time to the TTL of the session (for example 'extend 10h')")
+    ex.add_argument("duration", help="time to add, for example 10h, 90m or 1h30m")
+    ex.set_defaults(func=cmd_extend)
 
     sh = sub.add_parser("ssh", help="SSH to the relay (host key verified)")
     sh.add_argument("command", nargs=argparse.REMAINDER)

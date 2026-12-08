@@ -60,6 +60,10 @@ resource "aws_lightsail_instance" "this" {
   depends_on = [aws_scheduler_schedule.ttl]
 
   lifecycle {
+    # User data runs only at first boot. A later edit of bootstrap.sh must not replace a running relay
+    # (Lightsail replaces an instance when user_data changes), so 'extend' and 'refresh-firewall' stay in place.
+    ignore_changes = [user_data]
+
     precondition {
       condition     = terraform_data.session.output.region == var.aws_region && terraform_data.session.output.instance_name == var.instance_name
       error_message = "This Terraform state belongs to another session or Region. Run 'satmuxctl down' first. A Region change in place would orphan the instance."
