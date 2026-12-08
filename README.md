@@ -82,11 +82,11 @@ satmux client  ==== 12 TCP carriers to :8444 ==================>  satmux server 
 - **Bootstrap** (`scripts/bootstrap.sh`) runs as Lightsail user data on the first boot. It installs
   the session SSH host key, the pinned upstream commit, BBR and the systemd unit. It contains no PSK.
 - **PSK install** (`scripts/configure-server.sh`) runs over SSH. The PSK goes through stdin only.
-- **Client** (`scripts/satmux-client.py`) starts the upstream client without changes. If a full-tunnel
-  VPN owns the default route, the client sends the carriers through the physical interface (for
-  example `en0`), like `curl --interface en0`. Other traffic stays in the VPN. The client also
-  replaces each idle carrier after 2 MB or 2 minutes (`--rotate-mb`, `--rotate-min`). On flight 3, carriers
-  became slow after use. With rotation, slow downloads fell from 11 of 15 to 1 of 30.
+- **Client** (`scripts/satmux-client.py`) starts the upstream client. On macOS, the client sends the
+  carriers through the physical interface (for example, `en0`). Set `--bind-interface none` to follow
+  the default route. The client replaces each idle carrier after 2 MB or 2 minutes
+  (`--rotate-mb`, `--rotate-min`). On flight 3, carriers became slow after use. With rotation,
+  slow downloads fell from 11 of 15 to 1 of 30.
 - **`satmuxctl`** connects these steps. It uses Python 3.9+ and the standard library only.
 
 ## Requirements
@@ -150,6 +150,14 @@ For the whole system, run `./satmuxctl proxy on`. This runs the upstream `bin/sa
 - the `launchctl` variables `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`.
 
 Run `./satmuxctl proxy off` to undo it. `down` also undoes it.
+
+The system proxy and `satmuxctl env` exclude private IPv4 ranges and the relay IP.
+Add each internal hostname with `--bypass` so macOS can route it through the VPN.
+Repeat `--bypass` for more hosts. The session keeps the list when you turn the proxy off.
+
+```bash
+./satmuxctl proxy on --bypass internal.example.com
+```
 
 Ground fetch (one satellite round trip per request, TLS ends on the relay):
 

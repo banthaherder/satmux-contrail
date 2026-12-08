@@ -23,6 +23,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -56,6 +57,7 @@ DEFAULT_ROTATE_MIN = 2.0
 GH_SOCK = "/tmp/satmux-gh-tls.sock"
 IP_BOUND_IF = 25  # Darwin <netinet/in.h>
 TUNNEL_PREFIXES = ("utun", "ipsec", "ppp", "tun", "tap", "wg", "gif", "zt", "tailscale")
+PROXY_BYPASS = ("localhost", "127.0.0.1", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 AWS_REGION_RE = re.compile(r"^[a-z]{2}(-gov)?-[a-z]+-\d+$")
 BENCH_TARGETS = [
     ("npm registry", "https://registry.npmjs.org/react/latest"),
@@ -462,7 +464,7 @@ def physical_interface() -> Optional[str]:
 
 
 def resolve_bind_interface(option: str) -> Optional[str]:
-    """'auto': if a VPN owns the default route, use the physical interface. 'none': default route."""
+    """On macOS, auto uses the physical interface even with a split tunnel."""
     if option == "none":
         return None
     if option != "auto":
@@ -471,6 +473,8 @@ def resolve_bind_interface(option: str) -> Optional[str]:
         except OSError:
             raise Fail(f"no network interface named '{option}'")
         return option
+    if sys.platform == "darwin":
+        return physical_interface()
     d = default_interface()
     if d and is_tunnel(d):
         p = physical_interface()
@@ -960,6 +964,10 @@ def stop_client() -> bool:
     return bool(pid)
 
 
+def proxy_bypass(s: dict) -> list[str]:
+    return list(dict.fromkeys((*PROXY_BYPASS, s["public_ip"], *s.get("proxy_bypass", ()))))
+
+
 def macos_proxy(on: bool, s: dict) -> None:
     if sys.platform != "darwin":
         raise Fail("the system proxy integration uses macOS networksetup; it works on macOS only")
@@ -969,6 +977,11 @@ def macos_proxy(on: bool, s: dict) -> None:
         s["system_proxy"] = True  # record first, so 'down' always restores
         save_session(s)
         cp = run([VENDOR_DIR / "bin" / "satmux-macos", "on", s["public_ip"]], env=env, timeout=120)
+        service = env.get("SATMUX_WIFI_SERVICE", "Wi-Fi")
+        upstream_bypass = run(["networksetup", "-getproxybypassdomains", service]).stdout.splitlines()
+        bypass = list(dict.fromkeys((*upstream_bypass, *proxy_bypass(s))))
+        run(["networksetup", "-setproxybypassdomains", service, *bypass])
+        run(["launchctl", "setenv", "NO_PROXY", ",".join(bypass)])
     else:
         cp = run([VENDOR_DIR / "bin" / "satmux-macos", "off"], env=env, timeout=120)
         s["system_proxy"] = False
@@ -980,7 +993,7 @@ def env_exports(s: dict) -> str:
     return (f"export ALL_PROXY=socks5h://127.0.0.1:{s['socks_port']}\n"
             f"export HTTPS_PROXY=http://127.0.0.1:{s['http_port']}\n"
             f"export HTTP_PROXY=http://127.0.0.1:{s['http_port']}\n"
-            f"export NO_PROXY=localhost,127.0.0.1,::1\n"
+            f"export NO_PROXY={shlex.quote(','.join(proxy_bypass(s)))}\n"
             f"# undo: unset ALL_PROXY HTTPS_PROXY HTTP_PROXY NO_PROXY")
 
 
@@ -1618,11 +1631,18 @@ def cmd_client(a) -> None:
 
 def cmd_proxy(a) -> None:
     s = require_session()
+    if a.bypass and a.action != "on":
+        raise Fail("--bypass requires 'proxy on'")
     if a.action == "status":
         print(run([VENDOR_DIR / "bin" / "satmux-macos", "status"], check=False).stdout)
         return
     if a.action == "on" and not client_pid():
         raise Fail("the client is not running; the system proxy would break networking")
+    if a.bypass:
+        for entry in a.bypass:
+            if not re.fullmatch(r"[A-Za-z0-9.*:][A-Za-z0-9.*:/-]*", entry):
+                raise Fail(f"bad proxy bypass entry: {entry!r}")
+        s["proxy_bypass"] = a.bypass
     macos_proxy(a.action == "on", s)
 
 
@@ -1772,7 +1792,7 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--allowed-cidr", action="append", help="IPv4 CIDR for the satmux port (repeat; default 0.0.0.0/0)")
     up.add_argument("--ssh-cidr", action="append", help="IPv4 CIDR for SSH (repeat; default: your detected IPs /32)")
     up.add_argument("--system-proxy", action="store_true", help="also run upstream 'satmux-macos on' (changes macOS settings)")
-    up.add_argument("--bind-interface", default="auto", help="auto (bypass a full-tunnel VPN), none, or a name like en0")
+    up.add_argument("--bind-interface", default="auto", help="auto (use the physical interface on macOS), none, or a name like en0")
     up.add_argument("--no-benchmark", action="store_true", help="auto Region: skip the latency benchmark")
     up.add_argument("--rounds", type=int, default=6, help="auto Region: benchmark rounds (default 6)")
     up.add_argument("--no-ttl-cleanup", action="store_true", help="do not create the cloud-side TTL schedule")
@@ -1829,6 +1849,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     px = sub.add_parser("proxy", help="macOS system proxy + git/gh integration (upstream satmux-macos)")
     px.add_argument("action", choices=["on", "off", "status"])
+    px.add_argument("--bypass", action="append", metavar="HOST_OR_CIDR",
+                    help="replace the session's additional proxy bypass entries (repeat with proxy on)")
     px.set_defaults(func=cmd_proxy)
 
     sub.add_parser("env", help="print per-app proxy exports").set_defaults(func=cmd_env)
