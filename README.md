@@ -344,6 +344,7 @@ terraform -chdir=terraform fmt -check -recursive
 terraform -chdir=terraform validate
 ./satmuxctl test                            # live relay: 13 checks
 ./satmuxctl benchmark                       # direct vs SOCKS5 vs CONNECT vs ground fetch
+./satmuxctl benchmark --quick --repeat 5    # 6 sites at once; stop other network users first
 ./satmuxctl status                          # includes `ss` carrier and BBR counts from the relay
 ```
 

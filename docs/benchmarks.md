@@ -2,6 +2,15 @@
 
 Results from real flights. Add the results of each new flight to this file.
 
+## How to get a clean result
+
+- Stop other agents, sync apps (cloud drives, photo sync) and software updates on the laptop. They
+  use the same seat bandwidth. The modes run one after the other, so a burst of other traffic
+  changes the result of only one mode.
+- Pause VPNs such as Tailscale and WireGuard.
+- Use more rounds: `satmuxctl benchmark --quick --repeat 5`. Other passengers also change the link,
+  so more rounds help more than a quiet laptop.
+
 ## Flight 2, December 2026
 
 Setup:
