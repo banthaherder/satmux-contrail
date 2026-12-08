@@ -51,14 +51,14 @@ DEFAULT_BUNDLE = "nano_3_0"
 DEFAULT_PORT = 8444
 DEFAULT_CARRIERS = 12
 DEFAULT_TTL = "24h"
-DEFAULT_ROTATE_MB = 4.0
-DEFAULT_ROTATE_MIN = 5.0
+DEFAULT_ROTATE_MB = 2.0
+DEFAULT_ROTATE_MIN = 2.0
 GH_SOCK = "/tmp/satmux-gh-tls.sock"
 IP_BOUND_IF = 25  # Darwin <netinet/in.h>
 TUNNEL_PREFIXES = ("utun", "ipsec", "ppp", "tun", "tap", "wg", "gif", "zt", "tailscale")
 AWS_REGION_RE = re.compile(r"^[a-z]{2}(-gov)?-[a-z]+-\d+$")
 BENCH_TARGETS = [
-    ("GitHub API", "https://api.github.com/repos/torvalds/linux"),
+    ("npm registry", "https://registry.npmjs.org/react/latest"),
     ("PyPI JSON", "https://pypi.org/pypi/httpx/json"),
     ("Python Docs", "https://docs.python.org/3/"),
     ("Cloudflare trace", "https://www.cloudflare.com/cdn-cgi/trace"),
@@ -66,11 +66,12 @@ BENCH_TARGETS = [
     # (speed.cloudflare.com/__down sends ASCII zeros, which zlib makes almost zero bytes.)
     ("2 MB download", "https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz"),
 ]
-# 'benchmark --quick' uses the 6 sites of upstream bin/satmux-bench, except Hacker News: it sometimes
-# answers HTTP 503 to requests from the relay (a cloud IP). Python Docs replaces it.
+# 'benchmark --quick' uses the 6 sites of upstream bin/satmux-bench, with two changes. Hacker News
+# sometimes answers HTTP 503 to the relay (a cloud IP): Python Docs replaces it. The GitHub API allows
+# 60 requests per hour per IP without a token, and all satmux modes share the relay IP: npm replaces it.
 QUICK_TARGETS = [
     ("GitHub Repo", "https://github.com/leanprover/lean4"),
-    ("GitHub API", "https://api.github.com/repos/torvalds/linux"),
+    ("npm registry", "https://registry.npmjs.org/react/latest"),
     ("Python Docs", "https://docs.python.org/3/"),
     ("MDN Docs", "https://developer.mozilla.org/en-US/"),
     ("Cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
@@ -1777,9 +1778,9 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--no-ttl-cleanup", action="store_true", help="do not create the cloud-side TTL schedule")
     up.add_argument("--download-gb", type=float, default=25.0, help="expected download for the cost estimate")
     up.add_argument("--rotate-mb", type=float, default=DEFAULT_ROTATE_MB,
-                    help="replace an idle carrier after it carries this many MB (default 4; 0 = never)")
+                    help="replace an idle carrier after it carries this many MB (default 2; 0 = never)")
     up.add_argument("--rotate-min", type=float, default=DEFAULT_ROTATE_MIN,
-                    help="replace an idle carrier after this many minutes (default 5; 0 = never)")
+                    help="replace an idle carrier after this many minutes (default 2; 0 = never)")
     up.add_argument("--socks-port", type=int, default=1080)
     up.add_argument("--http-port", type=int, default=8080)
     up.add_argument("--fast-port", type=int, default=8081)

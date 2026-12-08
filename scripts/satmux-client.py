@@ -5,7 +5,7 @@ satmuxctl starts this file; you can also run it by hand:
 
     SATMUX_PSK="$(cat .state/psk)" python3 -I scripts/satmux-client.py \
         --satmux vendor/satmux/satmux.py --host RELAY_IP --port 8444 \
-        [--bind-interface en0] [--rotate-mb 4 --rotate-min 5] -- --carriers 12
+        [--bind-interface en0] [--rotate-mb 2 --rotate-min 2] -- --carriers 12
 
 1. --bind-interface pins the carrier sockets to one interface. If a full-tunnel VPN owns the
    default route, the carriers would ride inside the VPN and add its round trips. On macOS,
