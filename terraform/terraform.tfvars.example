@@ -1,0 +1,16 @@
+# Example only. satmuxctl writes the real values to ../.state/tfvars.json for each session.
+# Do not put secrets here: the PSK never goes through Terraform.
+
+aws_region        = "ap-southeast-1"
+instance_name     = "satmux-20261203-1015-ab12"
+availability_zone = "ap-southeast-1a"
+bundle_id         = "nano_3_0" # Sydney and Mumbai use nano_3_2 for the same size
+blueprint_id      = "ubuntu_24_04"
+satmux_port       = 8444
+satmux_carriers   = 12
+satmux_ref        = "2922ebb835d0eb939ddbdfa3b5e7e0f247a0dc0c"
+allowed_cidrs     = ["0.0.0.0/0"]
+ssh_allowed_cidrs = ["203.0.113.10/32"]
+ssh_public_key    = "ssh-ed25519 AAAA... satmux-session"
+ttl_hours         = 24
+created_at        = "2026-12-03T10:15:00Z"

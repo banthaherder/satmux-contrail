@@ -1,0 +1,1703 @@
+#!/usr/bin/env python3
+"""satmuxctl: an ephemeral satmux relay on AWS Lightsail (proof of concept).
+
+Terraform creates and destroys all cloud resources. The AWS CLI does read-only lookups
+('cleanup --delete' is the one exception, for orphans that are not in Terraform state).
+ssh installs the PSK. The upstream satmux client runs locally at the same pinned commit
+as the server. Python 3.9+ standard library only.
+
+Run './satmuxctl <command> -h' for the options of a command.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import fcntl
+import hashlib
+import hmac
+import http.client
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import ssl
+import stat
+import statistics
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import NamedTuple, Optional
+
+ROOT = Path(__file__).resolve().parent
+TF_DIR = ROOT / "terraform"
+CONFIG_DIR = ROOT / "config"
+SCRIPTS_DIR = ROOT / "scripts"
+STATE_DIR = ROOT / ".state"
+VENDOR_DIR = ROOT / "vendor" / "satmux"
+RESULTS_DIR = ROOT / "results"
+
+PROJECT = "satmux-contrail"
+UPSTREAM_REPO = "https://github.com/Th0rgal/satmux.git"
+DEFAULT_REF = "2922ebb835d0eb939ddbdfa3b5e7e0f247a0dc0c"
+DEFAULT_BUNDLE = "nano_3_0"
+DEFAULT_PORT = 8444
+DEFAULT_CARRIERS = 12
+DEFAULT_TTL = "24h"
+GH_SOCK = "/tmp/satmux-gh-tls.sock"
+IP_BOUND_IF = 25  # Darwin <netinet/in.h>
+TUNNEL_PREFIXES = ("utun", "ipsec", "ppp", "tun", "tap", "wg", "gif", "zt", "tailscale")
+AWS_REGION_RE = re.compile(r"^[a-z]{2}(-gov)?-[a-z]+-\d+$")
+BENCH_TARGETS = [
+    ("GitHub API", "https://api.github.com/repos/torvalds/linux"),
+    ("PyPI JSON", "https://pypi.org/pypi/httpx/json"),
+    ("Hacker News", "https://news.ycombinator.com/"),
+    ("Cloudflare trace", "https://www.cloudflare.com/cdn-cgi/trace"),
+    ("2 MB download", "https://speed.cloudflare.com/__down?bytes=2000000"),
+]
+
+
+# --------------------------------------------------------------------------- basics
+
+class Fail(Exception):
+    """A user-facing error. main() prints it and exits with status 1."""
+
+
+class AwsError(Exception):
+    pass
+
+
+def info(msg: str) -> None:
+    print(f"satmuxctl: {msg}", file=sys.stderr, flush=True)
+
+
+def warn(msg: str) -> None:
+    print(f"satmuxctl: WARNING: {msg}", file=sys.stderr, flush=True)
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def iso(t: datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(text: str) -> datetime:
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def fmt_td(td: timedelta) -> str:
+    mins = int(td.total_seconds() // 60)
+    return f"{mins // 60}h {mins % 60:02d}m" if mins >= 0 else "expired"
+
+
+def parse_duration_hours(text: str) -> float:
+    """'16h', '90m', '1h30m' or a bare number of hours -> hours."""
+    t = text.strip().lower()
+    m = re.fullmatch(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+)m)?", t)
+    if t and m and (m.group(1) or m.group(2)):
+        hours = float(m.group(1) or 0) + int(m.group(2) or 0) / 60
+    elif re.fullmatch(r"\d+(?:\.\d+)?", t):
+        hours = float(t)
+    else:
+        raise ValueError(f"bad duration '{text}': use for example 16h, 90m or 1h30m")
+    if not 0 < hours <= 168:
+        raise ValueError("the TTL must be more than 0 and not more than 168 hours")
+    return round(hours, 4)
+
+
+def sp(name: str) -> Path:
+    """Path of a file in the session state directory."""
+    return STATE_DIR / name
+
+
+def write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def tail_text(path: Path, n: int) -> str:
+    if not path.exists():
+        return f"({path.name} does not exist)"
+    return "\n".join(path.read_text(errors="replace").splitlines()[-n:])
+
+
+def load_session() -> Optional[dict]:
+    p = sp("session.json")
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def save_session(s: dict) -> None:
+    write_private(sp("session.json"), json.dumps(s, indent=2, sort_keys=True) + "\n")
+
+
+def require_session() -> dict:
+    s = load_session()
+    if not s:
+        raise Fail("no active session. Start one with './satmuxctl up'")
+    if not s.get("public_ip"):
+        raise Fail(f"session {s['name']} has no relay IP yet (phase {s.get('phase')}). Run './satmuxctl up' to resume it")
+    return s
+
+
+LOCKED_COMMANDS = {"up", "down", "refresh-firewall", "client", "proxy", "cleanup"}
+
+
+def acquire_lock(cmd: str) -> int:
+    """One session-changing command at a time.
+
+    Two 'up' runs at once overwrite each other's SSH keys and PSK in .state/ (seen on
+    2026-12-08). The lock ends when this process exits; child processes do not inherit it.
+    """
+    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(STATE_DIR / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        holder = os.read(fd, 200).decode(errors="replace").strip() or "unknown"
+        os.close(fd)
+        raise Fail(f"another satmuxctl command is changing this session (pid and command: {holder}). "
+                   "Wait for it to finish or stop it, then try again")
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()} {cmd}\n".encode())
+    return fd
+
+
+def read_psk() -> str:
+    p = sp("psk")
+    if not p.exists():
+        raise Fail("the session PSK is missing (.state/psk)")
+    psk = p.read_text().strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", psk):
+        raise Fail(".state/psk must hold 64 lowercase hex characters")
+    return psk
+
+
+def load_json(name: str) -> dict:
+    return json.loads((CONFIG_DIR / name).read_text())
+
+
+def run(cmd, *, check=True, input=None, timeout=None, env=None, cwd=None) -> subprocess.CompletedProcess:
+    cmd = [str(c) for c in cmd]
+    try:
+        cp = subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
+    except FileNotFoundError:
+        raise Fail(f"'{cmd[0]}' is not installed or not in PATH")
+    except subprocess.TimeoutExpired:
+        raise Fail(f"'{' '.join(cmd[:3])}' timed out after {timeout} s")
+    if check and cp.returncode != 0:
+        detail = ((cp.stderr or "") + (cp.stdout or "")).strip()[-1500:]
+        raise Fail(f"'{' '.join(cmd[:3])}' failed with exit {cp.returncode}: {detail}")
+    return cp
+
+
+def aws(args, region: Optional[str] = None, timeout: int = 120) -> dict:
+    """Run the AWS CLI (standard credential chain: AWS_PROFILE, SSO, env vars)."""
+    cmd = ["aws", *args, "--output", "json"]
+    if region:
+        cmd += ["--region", region]
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env={**os.environ, "AWS_PAGER": ""})
+    except FileNotFoundError:
+        raise Fail("the AWS CLI ('aws') is not installed")
+    except subprocess.TimeoutExpired:
+        raise AwsError(f"aws {' '.join(args[:2])}: timed out after {timeout} s")
+    if cp.returncode != 0:
+        raise AwsError(cp.stderr.strip()[-1500:])
+    return json.loads(cp.stdout) if cp.stdout.strip() else {}
+
+
+def validate_aws() -> dict:
+    try:
+        ident = aws(["sts", "get-caller-identity"])
+    except AwsError as e:
+        raise Fail(f"AWS credentials do not work: {e}\nSet AWS_PROFILE (or --profile) and run 'aws sso login' if you use SSO")
+    who = ident.get("Arn", "").split(":")[-1]
+    info(f"AWS account {ident.get('Account')} ({who.split('/')[0]})")
+    return ident
+
+
+# --------------------------------------------------------------------------- regions
+
+class Resolution(NamedTuple):
+    region: str
+    reason: str
+    country: Optional[str] = None
+
+
+def norm(text: str) -> str:
+    t = text.lower().strip()
+    t = re.sub(r"[\u2010-\u2015_\-.,/()]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def resolve_location(text: str, cfg: dict) -> Resolution:
+    """Map an AWS Region ID, a geographic name, an ISO country code or a country name to a Region."""
+    raw = text.strip()
+    if AWS_REGION_RE.match(raw.lower()):
+        return Resolution(raw.lower(), f"explicit AWS Region {raw.lower()}")
+    n = norm(raw)
+    if not n:
+        raise LookupError("empty location")
+    locations = {norm(k): v for k, v in cfg["locations"].items()}
+    if n in locations:
+        return Resolution(locations[n], f"location '{raw}'")
+    countries = cfg["countries"]
+    code = None
+    if len(n) == 2 and n.upper() in countries:
+        code = n.upper()
+    else:
+        names = {norm(c["name"]): k for k, c in countries.items()}
+        aliases = {norm(k): v.upper() for k, v in cfg["aliases"].items()}
+        code = names.get(n) or aliases.get(n)
+    if code in countries:
+        c = countries[code]
+        return Resolution(c["region"], f"{c['name']} ({code})", code)
+    raise LookupError(f"unknown location '{text}'. Use an ISO country code (KH), a country name, an AWS "
+                      f"Region ID (ap-southeast-1), or add the location to config/regions.json")
+
+
+def km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 6371.0 * 2 * math.asin(math.sqrt(a))
+
+
+def nearest_regions(lat: float, lon: float, cfg: dict, allowed=None, n: int = 4) -> list:
+    rows = [(r, km(lat, lon, v["lat"], v["lon"])) for r, v in cfg["regions"].items()
+            if allowed is None or r in allowed]
+    return sorted(rows, key=lambda x: x[1])[:n]
+
+
+def geo_region_for(country: Optional[str], lat, lon, cfg: dict) -> Optional[str]:
+    c = cfg["countries"].get((country or "").upper())
+    if not c:
+        return None
+    subs = c.get("subregions")
+    if subs and lat is not None and lon is not None:
+        regs = cfg["regions"]
+        return min(sorted(set(subs.values())), key=lambda r: km(lat, lon, regs[r]["lat"], regs[r]["lon"]))
+    return c["region"]
+
+
+def pick_bundle(requested: str, bundles: list) -> dict:
+    """The requested bundle, or the same size under its regional ID (nano_3_0 -> nano_3_2 in Sydney)."""
+    def usable(b):
+        return (b.get("isActive") and "LINUX_UNIX" in b.get("supportedPlatforms", [])
+                and b.get("publicIpv4AddressCount", 1) >= 1)
+    for b in bundles:
+        if b.get("bundleId") == requested and usable(b):
+            return b
+    m = re.fullmatch(r"(.+_\d+)_\d+", requested)
+    if m:
+        pat = re.compile(re.escape(m.group(1)) + r"_\d+")
+        same = sorted((b for b in bundles if pat.fullmatch(b.get("bundleId", "")) and usable(b)),
+                      key=lambda b: b["bundleId"])
+        if same:
+            return same[0]
+    active = sorted(b["bundleId"] for b in bundles if usable(b))
+    raise LookupError(f"bundle {requested} is not available. Active Linux bundles: {', '.join(active)}")
+
+
+def pick_blueprint(requested: Optional[str], blueprints: list) -> str:
+    active = {b["blueprintId"]: b for b in blueprints
+              if b.get("isActive") and b.get("platform", "LINUX_UNIX") == "LINUX_UNIX"}
+    if requested:
+        if requested not in active:
+            raise LookupError(f"blueprint {requested} is not active here")
+        return requested
+    lts = []
+    for bid, b in active.items():
+        m = re.fullmatch(r"ubuntu_(\d+)_04", bid)
+        if m and "LTS" in (b.get("version") or ""):
+            lts.append((int(m.group(1)), bid))
+    if not lts:
+        raise LookupError("no active Ubuntu LTS blueprint")
+    return max(lts)[1]
+
+
+def pick_az(region: str) -> str:
+    data = aws(["lightsail", "get-regions", "--include-availability-zones"], region=region)
+    for r in data.get("regions", []):
+        if r.get("name") == region:
+            zones = sorted(z["zoneName"] for z in r.get("availabilityZones", []) if z.get("state") == "available")
+            if zones:
+                return zones[0]
+    return f"{region}a"
+
+
+def lightsail_region_names() -> list:
+    return [r["name"] for r in aws(["lightsail", "get-regions"], region="us-east-1").get("regions", [])]
+
+
+def disabled_regions() -> set:
+    try:
+        data = aws(["ec2", "describe-regions", "--all-regions"], region="us-east-1")
+    except AwsError as e:
+        warn(f"could not read the Region opt-in status ({e.args[0][:120]}); assuming all Regions are enabled")
+        return set()
+    return {r["RegionName"] for r in data.get("Regions", []) if r.get("OptInStatus") == "not-opted-in"}
+
+
+# --------------------------------------------------------------------------- network
+
+def pin_socket(sock: socket.socket, iface: str) -> None:
+    if sys.platform == "darwin":
+        sock.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(iface))
+    elif hasattr(socket, "SO_BINDTODEVICE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode())
+    else:
+        raise OSError("interface pinning is not supported on this platform")
+
+
+def connect_tcp(host: str, port: int, iface: Optional[str] = None, timeout: float = 20.0) -> socket.socket:
+    last: Optional[OSError] = None
+    for fam, typ, proto, _, addr in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+        s = socket.socket(fam, typ, proto)
+        try:
+            if iface:
+                pin_socket(s, iface)
+            s.settimeout(timeout)
+            s.connect(addr)
+            return s
+        except OSError as e:
+            s.close()
+            last = e
+    raise last or OSError(f"no IPv4 address for {host}")
+
+
+class BoundHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection whose TCP socket is optionally pinned to one interface."""
+
+    def __init__(self, host: str, iface: Optional[str] = None, timeout: float = 20.0):
+        self._tls = ssl.create_default_context()
+        super().__init__(host, timeout=timeout, context=self._tls)
+        self._iface = iface
+
+    def connect(self):
+        raw = connect_tcp(self.host, self.port, self._iface, self.timeout)
+        self.sock = self._tls.wrap_socket(raw, server_hostname=self.host)
+
+
+def https_get(host: str, path: str, iface: Optional[str] = None, timeout: float = 20.0) -> bytes:
+    c = BoundHTTPSConnection(host, iface, timeout)
+    try:
+        c.request("GET", path, headers={"User-Agent": "satmuxctl/1", "Accept": "*/*"})
+        r = c.getresponse()
+        body = r.read()
+    finally:
+        c.close()
+    if r.status != 200:
+        raise OSError(f"https://{host}{path}: HTTP {r.status}")
+    return body
+
+
+def detect_egress(iface: Optional[str] = None) -> dict:
+    d = json.loads(https_get("ipinfo.io", "/json", iface))
+    lat = lon = None
+    if "," in d.get("loc", ""):
+        lat, lon = (float(x) for x in d["loc"].split(",", 1))
+    return {k: d.get(k) for k in ("ip", "city", "region", "country", "org")} | {"lat": lat, "lon": lon}
+
+
+def public_ip(iface: Optional[str] = None) -> str:
+    ip = https_get("api.ipify.org", "/", iface).decode().strip()
+    ipaddress.IPv4Address(ip)
+    return ip
+
+
+def default_interface() -> Optional[str]:
+    if sys.platform == "darwin":
+        m = re.search(r"interface:\s*(\S+)", run(["route", "-n", "get", "default"], check=False).stdout)
+    else:
+        m = re.search(r"\bdev\s+(\S+)", run(["ip", "route", "show", "default"], check=False).stdout)
+    return m.group(1) if m else None
+
+
+def is_tunnel(iface: str) -> bool:
+    return iface.startswith(TUNNEL_PREFIXES)
+
+
+def physical_interface() -> Optional[str]:
+    if sys.platform == "darwin":
+        for line in run(["netstat", "-rn", "-f", "inet"], check=False).stdout.splitlines():
+            p = line.split()
+            if len(p) >= 4 and p[0] == "default" and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", p[1]) and not is_tunnel(p[3]):
+                return p[3]
+        return None
+    for line in run(["ip", "route", "show", "default"], check=False).stdout.splitlines():
+        m = re.search(r"\bdev\s+(\S+)", line)
+        if m and not is_tunnel(m.group(1)):
+            return m.group(1)
+    return None
+
+
+def resolve_bind_interface(option: str) -> Optional[str]:
+    """'auto': if a VPN owns the default route, use the physical interface. 'none': default route."""
+    if option == "none":
+        return None
+    if option != "auto":
+        try:
+            socket.if_nametoindex(option)
+        except OSError:
+            raise Fail(f"no network interface named '{option}'")
+        return option
+    d = default_interface()
+    if d and is_tunnel(d):
+        p = physical_interface()
+        if p:
+            info(f"a VPN ({d}) owns the default route: carriers and probes go out through {p} directly")
+            return p
+        warn(f"a VPN ({d}) owns the default route and there is no physical default route; carriers use the VPN")
+    return None
+
+
+def _open_probe(region: str, iface: Optional[str], timeout: float):
+    c = BoundHTTPSConnection(f"dynamodb.{region}.amazonaws.com", iface, timeout)
+    t = time.monotonic()
+    c.connect()
+    return c, (time.monotonic() - t) * 1000
+
+
+def _probe_once(c: BoundHTTPSConnection) -> Optional[float]:
+    try:
+        t = time.monotonic()
+        c.request("GET", "/ping", headers={"User-Agent": "satmuxctl/1"})
+        r = c.getresponse()
+        r.read()
+        return (time.monotonic() - t) * 1000 if r.status == 200 else None
+    except (OSError, http.client.HTTPException):
+        c.close()
+        return None
+
+
+def probe_regions(regions: list, iface: Optional[str], rounds: int = 6, timeout: float = 20.0) -> dict:
+    """Paired latency probe of AWS regional endpoints (DynamoDB /ping).
+
+    A satellite PEP answers TCP handshakes on board, so TCP connect time says nothing about
+    distance. Instead, keep one HTTPS connection per Region and, in each round, send a small
+    request to every Region at the same time. Each request crosses the satellite once, so
+    'rel' (time minus the fastest Region in the same round) mostly cancels the satellite
+    jitter and leaves the ground-side difference.
+    """
+    out = {r: {"samples": [], "rel": []} for r in regions}
+    conns = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(regions))) as ex:
+        futs = {ex.submit(_open_probe, r, iface, timeout): r for r in regions}
+        for f in concurrent.futures.as_completed(futs):
+            r = futs[f]
+            try:
+                conns[r], out[r]["tls_ms"] = f.result()
+            except Exception as e:  # noqa: BLE001 - report any probe failure
+                out[r]["error"] = str(e)[:120]
+        for _ in range(rounds):
+            live = list(conns)
+            if not live:
+                break
+            times = dict(zip(live, ex.map(lambda r: _probe_once(conns[r]), live)))
+            ok = {r: t for r, t in times.items() if t is not None}
+            if not ok:
+                continue
+            base = min(ok.values())
+            for r, t in ok.items():
+                out[r]["samples"].append(t)
+                out[r]["rel"].append(t - base)
+    for c in conns.values():
+        c.close()
+    for v in out.values():
+        v["n"] = len(v["samples"])
+        if v["samples"]:
+            v["min_ms"] = min(v["samples"])
+            v["median_ms"] = statistics.median(v["samples"])
+            v["rel_median_ms"] = statistics.median(v["rel"])
+    return out
+
+
+def choose_region(geo: str, probes: dict, margin_ms: float = 40.0) -> tuple:
+    ranked = sorted((r for r, v in probes.items() if v.get("n", 0) >= 2),
+                    key=lambda r: (probes[r]["rel_median_ms"], probes[r]["min_ms"]))
+    if not ranked:
+        return geo, "the latency benchmark failed; geographic mapping"
+    best = ranked[0]
+    if best == geo:
+        return geo, "geographic mapping, also the lowest paired latency"
+    g = probes.get(geo, {})
+    if g.get("n", 0) >= 2:
+        gap = g["rel_median_ms"] - probes[best]["rel_median_ms"]
+        if gap <= margin_ms:
+            return geo, f"geographic mapping ({best} was only {gap:.0f} ms faster; margin {margin_ms:.0f} ms)"
+    return best, "lowest paired latency"
+
+
+def print_probe_table(probes: dict, cfg: dict) -> None:
+    print(f"  {'Region':<16}{'city':<13}{'n':>3}{'TLS hs':>9}{'min':>8}{'median':>8}{'+vs best':>10}", file=sys.stderr)
+    order = sorted(probes, key=lambda r: probes[r].get("rel_median_ms", 1e9))
+    for r in order:
+        v = probes[r]
+        city = cfg["regions"].get(r, {}).get("city", "")
+        if v.get("n"):
+            print(f"  {r:<16}{city:<13}{v['n']:>3}{v.get('tls_ms', 0):>8.0f}m{v['min_ms']:>7.0f}m"
+                  f"{v['median_ms']:>7.0f}m{v['rel_median_ms']:>9.0f}m", file=sys.stderr)
+        else:
+            print(f"  {r:<16}{city:<13}  failed: {v.get('error', 'no samples')}", file=sys.stderr)
+    print("  (ms; '+vs best' = median gap to the fastest Region in the same round)", file=sys.stderr)
+
+
+def auto_select(cfg: dict, usable: set, iface: Optional[str], benchmark: bool = True,
+                rounds: int = 6, margin_ms: float = 40.0, near_n: int = 4) -> tuple:
+    info("detecting the internet egress of this network (ipinfo.io)" + (f" through {iface}" if iface else ""))
+    try:
+        eg = detect_egress(iface)
+    except (OSError, ValueError) as e:
+        raise Fail(f"could not detect the egress location ({e}); use --country or --region")
+    info(f"egress {eg['ip']} {eg.get('org') or ''}: {eg.get('city')}, {eg.get('region')}, {eg.get('country')}")
+    geo = geo_region_for(eg.get("country"), eg.get("lat"), eg.get("lon"), cfg)
+    near = []
+    if eg.get("lat") is not None:
+        near = [r for r, _ in nearest_regions(eg["lat"], eg["lon"], cfg, usable, near_n)]
+    if geo and geo not in usable:
+        warn(f"{geo} (mapped from {eg.get('country')}) is not usable in this account; using the nearest Regions")
+        geo = None
+    geo = geo or (near[0] if near else None)
+    if not geo:
+        raise Fail("could not map the egress location to a Region; use --country or --region")
+    cands = [geo] + [r for r in near if r != geo]
+    details = {"egress": eg, "geo_region": geo, "candidates": cands}
+    if not benchmark:
+        return geo, "geographic mapping of the egress (benchmark skipped)", details
+    info(f"benchmarking {', '.join(cands)} ({rounds} paired rounds over the satellite path)")
+    probes = probe_regions(cands, iface, rounds)
+    print_probe_table(probes, cfg)
+    region, reason = choose_region(geo, probes, margin_ms)
+    details["probes"] = {r: {k: round(v[k], 1) for k in ("min_ms", "median_ms", "rel_median_ms") if k in v}
+                         | {"n": v.get("n", 0)} for r, v in probes.items()}
+    return region, reason, details
+
+
+# --------------------------------------------------------------------------- cost
+
+def estimate_cost(bundle: dict, region: str, hours: float, download_gb: float, pricing: dict) -> dict:
+    """Compute cost plus a best/worst case for transfer (the allowance proration is not documented)."""
+    hpm = pricing.get("hours_per_month", 744)
+    monthly = float(bundle["price"])
+    hourly = monthly / hpm
+    allowance = float(bundle["transferPerMonthInGb"])
+    rate = pricing.get("overage_usd_per_gb", {}).get(region)
+    prorated = allowance * hours / hpm
+    # A relay receives each downloaded byte (IN) and sends it on (OUT); both use the allowance,
+    # and only OUT above the allowance is billed: billed OUT = download - allowance / 2.
+    best_gb = max(0.0, download_gb - allowance / 2)
+    worst_gb = max(0.0, download_gb - prorated / 2)
+    return {
+        "hourly_usd": hourly,
+        "compute_usd": min(monthly, hourly * hours),
+        "allowance_gb": allowance,
+        "prorated_allowance_gb": prorated,
+        "counted_gb": 2 * download_gb,
+        "overage_usd_per_gb": rate,
+        "transfer_best_usd": None if rate is None else best_gb * rate,
+        "transfer_worst_usd": None if rate is None else worst_gb * rate,
+    }
+
+
+def print_cost(e: dict, hours: float, download_gb: float, region: str, bundle_id: str) -> None:
+    rate = e["overage_usd_per_gb"]
+    print(f"Estimated cost ({bundle_id} in {region}, {hours:g} h, {download_gb:g} GB downloaded):", file=sys.stderr)
+    print(f"  compute   ${e['compute_usd']:.3f}  (${e['hourly_usd']:.4f}/h, capped at the monthly price)", file=sys.stderr)
+    if rate is None:
+        print("  transfer  unknown overage rate for this Region (see config/pricing.json)", file=sys.stderr)
+        return
+    print(f"  transfer  {e['counted_gb']:g} GB counts against the allowance (IN + OUT); "
+          f"plan allowance {e['allowance_gb']:g} GB/month", file=sys.stderr)
+    print(f"            ${e['transfer_best_usd']:.2f} if the full monthly allowance is unused (no other "
+          f"{bundle_id} use this month)", file=sys.stderr)
+    print(f"            ${e['transfer_worst_usd']:.2f} if the allowance is prorated by hours "
+          f"({e['prorated_allowance_gb']:.1f} GB; not documented by AWS); OUT overage ${rate}/GB", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- terraform
+
+TF_PROGRESS = re.compile(r"(Creating\.\.\.|Creation complete|Destroying\.\.\.|Destruction complete|Modifying\.\.\."
+                         r"|Modifications complete|^Error|Plan:|Apply complete|Destroy complete|No changes)")
+
+
+def tf_env() -> dict:
+    return {**os.environ, "TF_IN_AUTOMATION": "1", "TF_INPUT": "0"}
+
+
+def tf_run(args: list, label: str) -> None:
+    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    log_path = sp("terraform.log")
+    with open(log_path, "a") as log:
+        log.write(f"\n=== {iso(utcnow())} terraform {args[0]}\n")
+        log.flush()
+        try:
+            proc = subprocess.Popen(["terraform", f"-chdir={TF_DIR}", *args], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, env=tf_env())
+        except FileNotFoundError:
+            raise Fail("terraform is not installed")
+        try:
+            for line in proc.stdout:
+                log.write(line)
+                if TF_PROGRESS.search(line):
+                    print(f"  {label}: {line.rstrip()}", file=sys.stderr, flush=True)
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            info("interrupted: waiting for Terraform to stop and save its state (Ctrl-C again forces it)")
+            try:
+                proc.wait(timeout=600)
+            except (KeyboardInterrupt, subprocess.TimeoutExpired):
+                proc.kill()
+            raise Fail("interrupted. The session is kept in .state/: run './satmuxctl up' to resume "
+                       "or './satmuxctl down' to destroy what was created")
+    for f in STATE_DIR.glob("terraform.tfstate*"):
+        os.chmod(f, 0o600)
+    if rc != 0:
+        raise Fail(f"terraform {args[0]} failed (exit {rc}). Last lines of .state/terraform.log:\n"
+                   + "\n".join("    " + l for l in tail_text(log_path, 25).splitlines()))
+
+
+def tf_init() -> None:
+    if (TF_DIR / ".terraform" / "providers").exists() and (TF_DIR / ".terraform" / "terraform.tfstate").exists():
+        return
+    tf_run(["init", "-input=false", "-no-color"], "init")
+
+
+def tf_apply() -> None:
+    tf_run(["apply", "-auto-approve", "-input=false", "-no-color", "-lock-timeout=120s",
+            f"-var-file={sp('tfvars.json')}"], "apply")
+
+
+def tf_destroy() -> None:
+    tf_run(["destroy", "-auto-approve", "-input=false", "-no-color", "-lock-timeout=120s",
+            f"-var-file={sp('tfvars.json')}"], "destroy")
+
+
+def tf_outputs() -> dict:
+    cp = run(["terraform", f"-chdir={TF_DIR}", "output", "-json"], env=tf_env(), timeout=120)
+    return {k: v.get("value") for k, v in json.loads(cp.stdout or "{}").items()}
+
+
+def state_resources() -> list:
+    """Managed resources in the local Terraform state (read from the file, no network)."""
+    p = sp("terraform.tfstate")
+    if not p.exists() or not p.read_text().strip():
+        return []
+    out = []
+    for r in json.loads(p.read_text()).get("resources", []):
+        if r.get("mode") != "managed":
+            continue
+        for inst in r.get("instances", []):
+            key = inst.get("index_key")
+            out.append(f"{r['type']}.{r['name']}" + (f"[{key}]" if key is not None else ""))
+    return out
+
+
+# --------------------------------------------------------------------------- ssh + server
+
+def ssh_base(s: dict, batch: bool = True) -> list:
+    opts = ["-F", "/dev/null", "-i", str(sp("ssh/id_ed25519")), "-o", "IdentitiesOnly=yes",
+            "-o", f"UserKnownHostsFile={sp('known_hosts')}", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
+            "-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=6",
+            "-o", "LogLevel=ERROR"]
+    if batch:
+        opts += ["-o", "BatchMode=yes"]
+    return ["ssh", *opts, f"{s.get('ssh_user') or 'ubuntu'}@{s['public_ip']}"]
+
+
+def ssh(s: dict, remote: str, *, input=None, timeout: int = 120, check: bool = True) -> subprocess.CompletedProcess:
+    return run([*ssh_base(s), remote], input=input, timeout=timeout, check=check)
+
+
+def write_known_hosts(s: dict) -> None:
+    algo, key = sp("ssh/host_ed25519_key.pub").read_text().split()[:2]
+    write_private(sp("known_hosts"), f"{s['public_ip']} {algo} {key}\n")
+
+
+def wait_for_bootstrap(s: dict, timeout: int = 900) -> None:
+    info("waiting for first-boot setup over SSH (host key, satmux checkout, BBR, systemd unit)")
+    deadline = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < deadline:
+        try:
+            cp = ssh(s, "cat /var/lib/satmux-bootstrap/status 2>/dev/null || echo pending", timeout=90, check=False)
+        except Fail as e:
+            cp, last = None, str(e)
+        if cp is not None:
+            if cp.returncode == 0:
+                status = (cp.stdout.strip().splitlines() or ["pending"])[-1]
+                if status == "ok":
+                    info("first-boot setup done (SSH host key verified)")
+                    return
+                if status.startswith("failed"):
+                    log = ssh(s, "sudo tail -n 40 /var/log/satmux-bootstrap.log", check=False, timeout=90).stdout
+                    raise Fail(f"bootstrap {status}\n{log}")
+                last = f"bootstrap {status}"
+            else:
+                last = (cp.stderr.strip().splitlines() or ["ssh failed"])[-1]
+        info(f"  not ready yet: {last}")
+        time.sleep(10)
+    raise Fail(f"first-boot setup did not finish in {timeout} s (last: {last}). 'Host key verification failed' "
+               "means the host does not show the session host key yet (or something is in the middle)")
+
+
+def configure_server(s: dict, psk: str) -> dict:
+    b64 = base64.b64encode((SCRIPTS_DIR / "configure-server.sh").read_bytes()).decode()
+    cp = ssh(s, f'sudo bash -c "$(echo {b64} | base64 -d)" configure-satmux', input=psk + "\n",
+             timeout=180, check=False)
+    result = dict(line.split("=", 1) for line in cp.stdout.splitlines() if "=" in line)
+    if cp.returncode != 0:
+        raise Fail(f"server configuration failed (exit {cp.returncode}): {cp.stderr.strip()[-1200:]}")
+    return result
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        try:
+            b = sock.recv(n - len(buf))
+        except socket.timeout:
+            break
+        if not b:
+            break
+        buf += b
+    return buf
+
+
+def satmux_handshake(ip: str, port: int, psk: bytes, iface: Optional[str] = None, timeout: float = 25.0) -> tuple:
+    """Run the upstream carrier handshake. Returns ('ok' | 'rejected' | 'unreachable', detail)."""
+    t0 = time.monotonic()
+    try:
+        sock = connect_tcp(ip, port, iface, timeout)
+    except OSError as e:
+        return "unreachable", f"connect failed: {e}"
+    try:
+        nonce = _recv_exact(sock, 32)
+        if len(nonce) < 32:
+            return "unreachable", "no server nonce (port closed or filtered, or not satmux)"
+        sid = os.urandom(16)
+        sock.sendall(sid + hmac.new(psk, b"ORB-MUX-V3" + nonce + sid, hashlib.sha256).digest())
+        got = _recv_exact(sock, 32)
+        dt = time.monotonic() - t0
+        exp = hmac.new(psk, b"ORB-MUX-V3-OK" + nonce + sid, hashlib.sha256).digest()
+        if len(got) == 32 and hmac.compare_digest(got, exp):
+            return "ok", f"the relay proved the PSK ({dt:.2f} s)"
+        return "rejected", f"the relay closed the carrier ({len(got)} bytes back, {dt:.2f} s)"
+    except OSError as e:
+        return "rejected", f"the relay reset the carrier ({e})"
+    finally:
+        sock.close()
+
+
+# --------------------------------------------------------------------------- client
+
+def ensure_upstream(ref: str) -> None:
+    """Local upstream checkout at the same pinned commit as the server."""
+    if not (VENDOR_DIR / ".git").exists():
+        info(f"cloning upstream satmux into {VENDOR_DIR.relative_to(ROOT)}")
+        VENDOR_DIR.parent.mkdir(parents=True, exist_ok=True)
+        run(["git", "clone", "--quiet", UPSTREAM_REPO, VENDOR_DIR], timeout=600)
+    head = run(["git", "-C", VENDOR_DIR, "rev-parse", "HEAD"]).stdout.strip()
+    if head != ref:
+        if run(["git", "-C", VENDOR_DIR, "cat-file", "-e", f"{ref}^{{commit}}"], check=False).returncode != 0:
+            run(["git", "-C", VENDOR_DIR, "fetch", "--quiet", "origin", ref], timeout=600)
+        run(["git", "-C", VENDOR_DIR, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", ref])
+    if run(["git", "-C", VENDOR_DIR, "status", "--porcelain", "--untracked-files=no"]).stdout.strip():
+        raise Fail(f"{VENDOR_DIR} has local changes; the client must run the same code as the server")
+
+
+def pid_cmdline(pid: int) -> str:
+    return run(["ps", "-o", "command=", "-p", str(pid)], check=False).stdout.strip()
+
+
+def client_pid() -> Optional[int]:
+    p = sp("client.pid")
+    if not p.exists():
+        return None
+    try:
+        pid = int(p.read_text().strip())
+        os.kill(pid, 0)
+    except (ValueError, ProcessLookupError, PermissionError):
+        return None
+    return pid if "satmux-client.py" in pid_cmdline(pid) else None
+
+
+def other_satmux_clients(exclude: Optional[int] = None) -> list:
+    rows = []
+    for line in run(["ps", "-axo", "pid=,command="], check=False).stdout.splitlines():
+        pid_s, _, cmd = line.strip().partition(" ")
+        if not pid_s.isdigit() or int(pid_s) in (exclude, os.getpid()):
+            continue
+        if "satmux.py client" in cmd or "satmux-client.py" in cmd:
+            rows.append(line.strip())
+    return rows
+
+
+def busy_ports(ports: list) -> list:
+    busy = []
+    for port in ports:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            busy.append(port)
+        finally:
+            s.close()
+    return busy
+
+
+def client_carriers() -> Optional[str]:
+    """'N/M' from the last carrier line of the client log."""
+    p = sp("client.log")
+    if not p.exists():
+        return None
+    found = re.findall(r"warm pool=(\d+/\d+)", p.read_text(errors="replace")[-20000:])
+    return found[-1] if found else None
+
+
+def start_client(s: dict, psk: str, wait: float = 90.0) -> None:
+    ensure_upstream(s["satmux_ref"])
+    pid = client_pid()
+    if pid:
+        raise Fail(f"the satmux client is already running (pid {pid}); use './satmuxctl client restart'")
+    others = other_satmux_clients()
+    if others:
+        raise Fail("another satmux client is running; stop it first:\n  " + "\n  ".join(others))
+    ports = [int(s["socks_port"]), int(s["http_port"]), int(s["fast_port"])]
+    busy = busy_ports(ports)
+    if busy:
+        raise Fail(f"local ports {busy} are in use. Free them, or start with --socks-port/--http-port/--fast-port")
+    iface = s.get("bind_interface")
+    cmd = [sys.executable, "-I", str(SCRIPTS_DIR / "satmux-client.py"), "--satmux", str(VENDOR_DIR / "satmux.py"),
+           "--host", s["public_ip"], "--port", str(s["port"])]
+    if iface:
+        cmd += ["--bind-interface", iface]
+    cmd += ["--", "--carriers", str(s["carriers"]), "--socks-port", str(ports[0]),
+            "--http-port", str(ports[1]), "--fast-port", str(ports[2])]
+    log_path = sp("client.log")
+    offset = log_path.stat().st_size if log_path.exists() else 0
+    with open(log_path, "ab") as log:
+        log.write(f"\n=== {iso(utcnow())} relay {s['public_ip']}:{s['port']} carriers={s['carriers']} "
+                  f"via {iface or 'default route'}\n".encode())
+        log.flush()
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                env={**os.environ, "SATMUX_PSK": psk}, cwd=str(STATE_DIR), start_new_session=True)
+    write_private(sp("client.pid"), f"{proc.pid}\n")
+    want = min(3, int(s["carriers"]))
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise Fail(f"the client exited with code {proc.returncode}:\n{tail_text(log_path, 15)}")
+        text = log_path.read_bytes()[offset:].decode(errors="replace")
+        ready = text.count(" READY (warm pool=")
+        if "Ready!" in text and ready >= want:
+            info(f"client running (pid {proc.pid}); {ready}/{s['carriers']} carriers up so far")
+            return
+        time.sleep(1)
+    raise Fail(f"the client has fewer than {want} carriers after {wait:.0f} s (it keeps retrying). "
+               "See .state/client.log. This network may block the relay port")
+
+
+def stop_client() -> bool:
+    pid = client_pid()
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, signal.SIGKILL)
+        info(f"stopped the satmux client (pid {pid})")
+    sp("client.pid").unlink(missing_ok=True)
+    try:
+        st = os.lstat(GH_SOCK)
+        if stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid():
+            os.unlink(GH_SOCK)
+    except FileNotFoundError:
+        pass
+    return bool(pid)
+
+
+def macos_proxy(on: bool, s: dict) -> None:
+    if sys.platform != "darwin":
+        raise Fail("the system proxy integration uses macOS networksetup; it works on macOS only")
+    ensure_upstream(s["satmux_ref"])
+    env = {**os.environ, "SATMUX_SOCKS_PORT": str(s["socks_port"]), "SATMUX_HTTP_PORT": str(s["http_port"])}
+    if on:
+        s["system_proxy"] = True  # record first, so 'down' always restores
+        save_session(s)
+        cp = run([VENDOR_DIR / "bin" / "satmux-macos", "on", s["public_ip"]], env=env, timeout=120)
+    else:
+        cp = run([VENDOR_DIR / "bin" / "satmux-macos", "off"], env=env, timeout=120)
+        s["system_proxy"] = False
+        save_session(s)
+    print(cp.stdout.strip())
+
+
+def env_exports(s: dict) -> str:
+    return (f"export ALL_PROXY=socks5h://127.0.0.1:{s['socks_port']}\n"
+            f"export HTTPS_PROXY=http://127.0.0.1:{s['http_port']}\n"
+            f"export HTTP_PROXY=http://127.0.0.1:{s['http_port']}\n"
+            f"export NO_PROXY=localhost,127.0.0.1,::1\n"
+            f"# undo: unset ALL_PROXY HTTPS_PROXY HTTP_PROXY NO_PROXY")
+
+
+# --------------------------------------------------------------------------- up / down
+
+def detect_ssh_cidrs(iface: Optional[str]) -> list:
+    ips = set()
+    paths = [("the default route", None)] + ([(iface, iface)] if iface else [])
+    for label, i in paths:
+        try:
+            ips.add(public_ip(i))
+        except (OSError, ValueError) as e:
+            warn(f"could not detect the public IP through {label}: {e}")
+    if not ips:
+        raise Fail("could not detect your public IP for the SSH rule; pass --ssh-cidr A.B.C.D/32")
+    return sorted(f"{ip}/32" for ip in ips)
+
+
+def check_cidrs(cidrs: list) -> list:
+    try:
+        return sorted({str(ipaddress.IPv4Network(c, strict=False)) for c in cidrs})
+    except ValueError as e:
+        raise Fail(f"bad CIDR: {e}")
+
+
+def new_session(a) -> dict:
+    cfg = load_json("regions.json")
+    ls_regions = set(lightsail_region_names())
+    disabled = disabled_regions()
+    usable = ls_regions - disabled
+    iface = resolve_bind_interface(a.bind_interface)
+    details: dict = {}
+    if a.region:
+        region, reason = a.region.lower(), "explicit --region"
+    elif a.country:
+        try:
+            res = resolve_location(a.country, cfg)
+        except LookupError as e:
+            raise Fail(str(e))
+        region, reason = res.region, f"--country {a.country}: {res.reason}"
+    else:
+        region, reason, details = auto_select(cfg, usable, iface, benchmark=not a.no_benchmark, rounds=a.rounds)
+    if region not in ls_regions:
+        raise Fail(f"{region} has no Lightsail. Lightsail Regions: {', '.join(sorted(ls_regions))}")
+    if region in disabled:
+        c = cfg["regions"].get(region)
+        alt = nearest_regions(c["lat"], c["lon"], cfg, usable, 1)[0][0] if c else "another Region"
+        raise Fail(f"{region} is an opt-in Region that is not enabled in this AWS account. "
+                   f"Enable it in the account settings, or use --region {alt}")
+    info(f"Region {region}: {reason}")
+
+    bundles = aws(["lightsail", "get-bundles"], region=region).get("bundles", [])
+    try:
+        bundle = pick_bundle(a.bundle or DEFAULT_BUNDLE, bundles)
+        blueprint = pick_blueprint(a.blueprint, aws(["lightsail", "get-blueprints"], region=region).get("blueprints", []))
+    except LookupError as e:
+        raise Fail(f"{region}: {e}")
+    if bundle["bundleId"] != (a.bundle or DEFAULT_BUNDLE):
+        info(f"bundle {a.bundle or DEFAULT_BUNDLE} is called {bundle['bundleId']} in {region} (same size)")
+    az = pick_az(region)
+    try:
+        ttl_h = parse_duration_hours(a.ttl)
+    except ValueError as e:
+        raise Fail(str(e))
+    now = utcnow()
+    name = f"satmux-{now:%Y%m%d-%H%M}-{secrets.token_hex(2)}"
+    ssh_cidrs = check_cidrs(a.ssh_cidr) if a.ssh_cidr else detect_ssh_cidrs(iface)
+    allowed = check_cidrs(a.allowed_cidr) if a.allowed_cidr else ["0.0.0.0/0"]
+
+    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    psk = secrets.token_hex(32)  # 256-bit PSK; never passed to Terraform
+    write_private(sp("psk"), psk + "\n")
+    sp("ssh").mkdir(mode=0o700, exist_ok=True)
+    for key, comment in (("id_ed25519", name), ("host_ed25519_key", f"{name}-host")):
+        for f in (sp(f"ssh/{key}"), sp(f"ssh/{key}.pub")):
+            f.unlink(missing_ok=True)
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", sp(f"ssh/{key}")])
+    tfvars = {
+        "aws_region": region, "instance_name": name, "availability_zone": az,
+        "bundle_id": bundle["bundleId"], "blueprint_id": blueprint,
+        "satmux_port": a.port, "satmux_carriers": a.carriers, "satmux_ref": a.ref,
+        "allowed_cidrs": allowed, "ssh_allowed_cidrs": ssh_cidrs,
+        "ssh_public_key": sp("ssh/id_ed25519.pub").read_text().strip(),
+        "ssh_host_private_key": sp("ssh/host_ed25519_key").read_text(),
+        "ttl_hours": ttl_h, "created_at": iso(now), "enable_ttl_cleanup": not a.no_ttl_cleanup,
+    }
+    write_private(sp("tfvars.json"), json.dumps(tfvars, indent=2) + "\n")
+    s = {
+        "name": name, "region": region, "availability_zone": az, "bundle_id": bundle["bundleId"],
+        "requested_bundle": a.bundle or DEFAULT_BUNDLE, "blueprint_id": blueprint, "port": a.port,
+        "carriers": a.carriers, "satmux_ref": a.ref, "created_at": iso(now), "ttl_hours": ttl_h,
+        "expires_at": iso(now + timedelta(hours=ttl_h)), "allowed_cidrs": allowed, "ssh_cidrs": ssh_cidrs,
+        "bind_interface": iface, "system_proxy": False, "phase": "new", "socks_port": a.socks_port,
+        "http_port": a.http_port, "fast_port": a.fast_port, "ttl_cleanup": not a.no_ttl_cleanup,
+        "selection": {"reason": reason, **details},
+        "price": {"monthly_usd": float(bundle["price"]), "transfer_gb_per_month": bundle["transferPerMonthInGb"]},
+    }
+    save_session(s)
+    print_cost(estimate_cost(bundle, region, ttl_h, a.download_gb, load_json("pricing.json")),
+               ttl_h, a.download_gb, region, bundle["bundleId"])
+    return s
+
+
+def provision(s: dict) -> None:
+    tf_init()
+    if s.get("phase") == "new":
+        s["phase"] = "provisioning"
+        save_session(s)
+    info(f"terraform apply: {s['name']} in {s['region']} ({s['bundle_id']}, {s['blueprint_id']})")
+    tf_apply()
+    out = tf_outputs()
+    s.update(public_ip=out["public_ip"], ssh_user=out.get("ssh_user") or "ubuntu",
+             expires_at=out.get("expires_at") or s["expires_at"], ttl_schedule=out.get("ttl_schedule"),
+             availability_zone=out.get("availability_zone") or s.get("availability_zone"))
+    if s["phase"] == "provisioning":
+        s["phase"] = "provisioned"
+    save_session(s)
+    write_known_hosts(s)
+
+
+def finish_up(s: dict, system_proxy: bool) -> None:
+    psk = read_psk()
+    wait_for_bootstrap(s)
+    info("installing the PSK over SSH (stdin) and starting satmux under systemd")
+    r = configure_server(s, psk)
+    s["server"] = {k: r.get(k) for k in ("bbr", "tcp_congestion_control", "default_qdisc", "listen_addr",
+                                         "satmux_ref", "python", "env_file_mode")}
+    if r.get("satmux_ref") != s["satmux_ref"]:
+        raise Fail(f"the relay runs satmux {r.get('satmux_ref')}, expected {s['satmux_ref']}")
+    if r.get("bbr") == "active":
+        info(f"BBR active (tcp_congestion_control={r.get('tcp_congestion_control')}, "
+             f"default_qdisc={r.get('default_qdisc')})")
+    else:
+        warn(f"BBR is NOT active on the relay ({r.get('bbr')}); satmux runs with "
+             f"{r.get('tcp_congestion_control')} instead")
+    if s["phase"] in ("provisioned", "provisioning"):
+        s["phase"] = "configured"
+    save_session(s)
+    iface = s.get("bind_interface")
+    status, detail = satmux_handshake(s["public_ip"], int(s["port"]), bytes.fromhex(psk), iface)
+    if status != "ok":
+        raise Fail(f"satmux handshake {status}: {detail}. Check './satmuxctl logs' and whether this "
+                   f"network allows TCP {s['port']}")
+    info(f"satmux handshake: {detail}")
+    status, detail = satmux_handshake(s["public_ip"], int(s["port"]), secrets.token_bytes(32), iface)
+    if status == "ok":
+        raise Fail("the relay accepted a WRONG PSK. Stop and investigate before you use it")
+    info(f"wrong-PSK check: {detail}")
+    start_client(s, psk)
+    s["phase"] = "ready"
+    save_session(s)
+    if system_proxy:
+        macos_proxy(True, s)
+    print_summary(s)
+
+
+def print_summary(s: dict) -> None:
+    left = parse_iso(s["expires_at"]) - utcnow()
+    print(f"""
+satmux relay ready
+  relay      {s['public_ip']}:{s['port']}  ({s['region']}, {s['bundle_id']}, {s['name']})
+  expires    {s['expires_at']} (in {fmt_td(left)}){'; the cloud schedule deletes the instance then' if s.get('ttl_cleanup', True) else ''}
+  carriers   {s['carriers']} through {s.get('bind_interface') or 'the default route'}
+  local      SOCKS5 127.0.0.1:{s['socks_port']} | HTTP CONNECT 127.0.0.1:{s['http_port']} | ground fetch 127.0.0.1:{s['fast_port']}
+  system     macOS proxy {'ON (./satmuxctl proxy off to undo)' if s.get('system_proxy') else 'off (opt-in: ./satmuxctl proxy on)'}
+
+Per-app use (prefer SOCKS5/CONNECT for sensitive HTTPS; ground fetch ends TLS on the relay):
+{env_exports(s)}
+  curl https://api.ipify.org        # prints {s['public_ip']}
+
+Next: ./satmuxctl test | ./satmuxctl benchmark | ./satmuxctl status | ./satmuxctl down
+""")
+
+
+def cmd_up(a) -> None:
+    for tool in ("terraform", "aws", "ssh", "ssh-keygen", "git", "curl"):
+        if not shutil.which(tool):
+            raise Fail(f"'{tool}' is required but not in PATH")
+    validate_aws()
+    s = load_session()
+    if s:
+        given = [f"--{o}" for o in ("region", "country", "bundle", "blueprint") if getattr(a, o)]
+        if given:
+            raise Fail(f"session {s['name']} already exists in {s['region']}. A new Region or size needs a new "
+                       f"session: run './satmuxctl down' first ({', '.join(given)} given)")
+        if parse_iso(s["expires_at"]) <= utcnow():
+            raise Fail(f"session {s['name']} expired at {s['expires_at']} (its schedule deletes the instance). "
+                       "Run './satmuxctl down', then './satmuxctl up'")
+        if s.get("phase") == "ready" and client_pid():
+            info(f"session {s['name']} is already up; see './satmuxctl status'")
+            return
+        info(f"resuming session {s['name']} in {s['region']} (phase {s.get('phase')}); "
+             "session settings are kept, new --ttl/--port/... options are ignored")
+    else:
+        if state_resources():
+            raise Fail("Terraform state has resources but there is no session file. Run './satmuxctl down' "
+                       "(needs .state/tfvars.json) or './satmuxctl cleanup'")
+        s = new_session(a)
+    provision(s)
+    finish_up(s, a.system_proxy)
+
+
+def verify_deleted(s: dict) -> None:
+    try:
+        inst = aws(["lightsail", "get-instance", "--instance-name", s["name"]], region=s["region"])
+    except AwsError as e:
+        if "NotFoundException" in str(e) or "does not exist" in str(e):
+            info(f"verified: instance {s['name']} no longer exists in {s['region']}")
+            return
+        raise Fail(f"could not verify that {s['name']} is deleted: {e}. Session files are kept")
+    state = inst.get("instance", {}).get("state", {}).get("name")
+    raise Fail(f"instance {s['name']} still exists in {s['region']} (state {state}). Session files are kept")
+
+
+def remove_session_files(s: Optional[dict]) -> None:
+    if s:
+        hours = (utcnow() - parse_iso(s["created_at"])).total_seconds() / 3600
+        rec = {k: s.get(k) for k in ("name", "region", "bundle_id", "created_at", "public_ip")}
+        rec.update(destroyed_at=iso(utcnow()), hours=round(hours, 2),
+                   compute_usd=round(min(s["price"]["monthly_usd"], s["price"]["monthly_usd"] / 744 * hours), 4))
+        with open(sp("history.jsonl"), "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    for name in ("psk", "tfvars.json", "known_hosts", "session.json", "client.pid",
+                 "terraform.tfstate", "terraform.tfstate.backup"):
+        sp(name).unlink(missing_ok=True)
+    shutil.rmtree(sp("ssh"), ignore_errors=True)
+    for f in list(STATE_DIR.glob("*.log")) + list(STATE_DIR.glob(".*.tmp")):
+        f.unlink()
+
+
+def cmd_down(a) -> None:
+    s = load_session()
+    resources = state_resources()
+    if not s and not resources:
+        info("no session and no Terraform resources: nothing to destroy")
+        return
+    if s and s.get("system_proxy"):
+        try:
+            macos_proxy(False, s)
+        except Fail as e:
+            warn(f"could not restore the macOS proxy settings: {e}\nRun: vendor/satmux/bin/satmux-macos off")
+    stop_client()
+    if resources:
+        if not sp("tfvars.json").exists():
+            raise Fail("the Terraform state has resources, but .state/tfvars.json is missing. "
+                       "Restore it, or use './satmuxctl cleanup --delete'")
+        validate_aws()
+        tf_init()
+        for attempt in (1, 2, 3):
+            try:
+                tf_destroy()
+                break
+            except Fail as e:
+                if attempt == 3:
+                    raise Fail(f"{e}\n\nNothing was removed locally: .state/ still holds the Terraform state. "
+                               "Fix the cause (network, credentials) and run './satmuxctl down' again")
+                warn(f"destroy attempt {attempt} failed; retry in 15 s")
+                time.sleep(15)
+    left = state_resources()
+    if left:
+        raise Fail(f"the Terraform state still lists {left}. Session files are kept")
+    if s:
+        verify_deleted(s)
+    if a.keep_files:
+        info("--keep-files: session files are kept in .state/")
+        return
+    remove_session_files(s)
+    info("removed the PSK, SSH keys, Terraform state and logs of the session (summary in .state/history.jsonl)")
+
+
+# --------------------------------------------------------------------------- status / logs / test
+
+REMOTE_STATUS = r"""
+p=$(sed -n 's/^SATMUX_PORT=//p' /etc/satmux/settings.env)
+echo "service=$(systemctl is-active satmux)"
+echo "active_since=$(systemctl show -p ActiveEnterTimestamp --value satmux)"
+echo "restarts=$(systemctl show -p NRestarts --value satmux)"
+echo "listen=$(ss -Hltn "sport = :$p" | awk '{print $4}' | paste -sd, -)"
+echo "carriers=$(ss -Htn state established "( sport = :$p )" | wc -l)"
+echo "carriers_bbr=$(ss -Htni state established "( sport = :$p )" | grep -c bbr)"
+echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control)"
+echo "default_qdisc=$(sysctl -n net.core.default_qdisc)"
+echo "memory=$(free -m | awk '/Mem:/ {print $3 "/" $2 " MB"}')"
+echo "load=$(cut -d' ' -f1-3 /proc/loadavg)"
+echo "env_file=$(sudo stat -c '%a %U:%G' /etc/satmux/server.env)"
+"""
+
+
+def remote_status(s: dict) -> dict:
+    cp = ssh(s, REMOTE_STATUS, timeout=90, check=False)
+    if cp.returncode != 0:
+        raise Fail(f"SSH failed: {cp.stderr.strip()[-300:]}. If your public IP changed, run "
+                   "'./satmuxctl refresh-firewall'")
+    return dict(line.split("=", 1) for line in cp.stdout.splitlines() if "=" in line)
+
+
+def cmd_status(a) -> None:
+    s = load_session()
+    res = state_resources()
+    if not s:
+        print("No active session." + (f" The Terraform state still lists: {', '.join(res)}" if res else ""))
+        return
+    now = utcnow()
+    hours = (now - parse_iso(s["created_at"])).total_seconds() / 3600
+    hourly = s["price"]["monthly_usd"] / 744
+    left = parse_iso(s["expires_at"]) - now
+    pid = client_pid()
+    rows = [
+        ("session", f"{s['name']} (phase {s.get('phase')})"),
+        ("region", f"{s['region']} ({s.get('availability_zone')}), {s['bundle_id']}, {s['blueprint_id']}"),
+        ("relay", f"{s.get('public_ip')}:{s['port']}"),
+        ("created", f"{s['created_at']} ({hours:.1f} h ago, ~${hours * hourly:.3f} compute so far)"),
+        ("expires", f"{s['expires_at']} ({'in ' + fmt_td(left) if left.total_seconds() > 0 else 'EXPIRED'})"),
+        ("terraform", f"{len(res)} resources in .state/terraform.tfstate"),
+        ("ssh from", ", ".join(s.get("ssh_cidrs", []))),
+        ("client", f"running, pid {pid}, carriers {client_carriers() or '?'} (log: .state/client.log)"
+                   if pid else "NOT running ('./satmuxctl client start')"),
+        ("carriers via", s.get("bind_interface") or "default route"),
+        ("system proxy", "ON" if s.get("system_proxy") else "off"),
+    ]
+    for k, v in rows:
+        print(f"  {k:<13} {v}")
+    if a.offline:
+        return
+    try:
+        inst = aws(["lightsail", "get-instance", "--instance-name", s["name"]], region=s["region"])["instance"]
+        print(f"  {'instance':<13} {inst['state']['name']} (Lightsail API)")
+    except AwsError as e:
+        print(f"  {'instance':<13} unknown: {str(e)[-160:]}")
+    if s.get("ttl_schedule"):
+        try:
+            sch = aws(["scheduler", "get-schedule", "--name", s["ttl_schedule"]], region=s["region"])
+            print(f"  {'ttl schedule':<13} {sch.get('State')} {sch.get('ScheduleExpression')} UTC -> lightsail:deleteInstance")
+        except AwsError as e:
+            print(f"  {'ttl schedule':<13} not found: {str(e)[-160:]}")
+    try:
+        r = remote_status(s)
+        print(f"  {'remote':<13} satmux {r.get('service')} since {r.get('active_since')}, restarts {r.get('restarts')}, "
+              f"listening {r.get('listen')}")
+        print(f"  {'':<13} {r.get('carriers')} carrier connections ({r.get('carriers_bbr')} using bbr); "
+              f"congestion control {r.get('tcp_congestion_control')}, qdisc {r.get('default_qdisc')}")
+        print(f"  {'':<13} memory {r.get('memory')}, load {r.get('load')}, server.env {r.get('env_file')}")
+    except Fail as e:
+        print(f"  {'remote':<13} {e}")
+
+
+def cmd_logs(a) -> None:
+    if a.client:
+        print(tail_text(sp("client.log"), a.lines))
+        return
+    s = require_session()
+    if a.bootstrap:
+        remote = f"sudo tail -n {a.lines} /var/log/satmux-bootstrap.log"
+    else:
+        remote = f"sudo journalctl -u satmux --no-pager -n {a.lines}" + (" -f" if a.follow else "")
+    sys.stdout.flush()
+    os.execvp("ssh", [*ssh_base(s), remote])
+
+
+def curl_text(args: list, timeout: int = 40) -> tuple:
+    cp = run(["curl", "-sS", "--max-time", str(timeout), *args], check=False, timeout=timeout + 15)
+    return cp.returncode, cp.stdout.strip(), cp.stderr.strip()
+
+
+def cmd_test(a) -> None:
+    s = require_session()
+    psk = read_psk()
+    results = []
+
+    def check(name: str, ok: bool, detail: str) -> None:
+        results.append(ok)
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}: {detail}", flush=True)
+
+    ip, sp_, hp, fp = s["public_ip"], s["socks_port"], s["http_port"], s["fast_port"]
+    pid = client_pid()
+    check("client process", bool(pid), f"pid {pid}" if pid else "not running")
+    if pid:
+        lsof = run(["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"], check=False).stdout
+        addrs = sorted(set(re.findall(r"TCP (\S+) \(LISTEN\)", lsof)))
+        check("listeners on loopback only", bool(addrs) and all(x.startswith(("127.0.0.1:", "[::1]:")) for x in addrs),
+              ", ".join(addrs) or "none found")
+    rc, out, err = curl_text(["--proxy", f"socks5h://127.0.0.1:{sp_}", "https://api.ipify.org"])
+    check("SOCKS5 (socks5h, end-to-end TLS)", out == ip, f"egress {out or err}")
+    rc, out, err = curl_text(["--proxy", f"http://127.0.0.1:{hp}", "https://api.ipify.org"])
+    check("HTTP CONNECT (end-to-end TLS)", out == ip, f"egress {out or err}")
+    rc, out, err = curl_text(["--proxy", f"http://127.0.0.1:{hp}", "http://api.ipify.org"])
+    check("HTTP proxy, plain http://", out == ip, f"egress {out or err}")
+    rc, out, err = curl_text(["-D", "-", "--noproxy", "*", f"http://127.0.0.1:{fp}/https://api.ipify.org"])
+    body = re.split(r"\r?\n\r?\n", out)[-1].strip() if out else ""  # text mode turns \r\n into \n
+    check("ground fetch (TLS ends on the relay)", body == ip and "X-Orb-Sat-Mux" in out, f"egress {body or err}")
+    st, d = satmux_handshake(ip, int(s["port"]), bytes.fromhex(psk), s.get("bind_interface"))
+    check("handshake with the session PSK", st == "ok", d)
+    st, d = satmux_handshake(ip, int(s["port"]), secrets.token_bytes(32), s.get("bind_interface"))
+    check("handshake with a wrong PSK is refused", st == "rejected", d)
+    rc, out, err = curl_text(["--proxy", f"socks5h://127.0.0.1:{sp_}", "http://169.254.169.254/latest/meta-data/"], 20)
+    check("relay blocks instance metadata (SSRF)", rc != 0 and not out, f"curl exit {rc}")
+    rc, out, err = curl_text(["--http0.9", "--proxy", f"socks5h://127.0.0.1:{sp_}", "http://127.0.0.1:22/"], 20)
+    check("relay blocks its own localhost (SSRF)", "SSH-" not in out, "no SSH banner" if "SSH-" not in out else out[:40])
+    try:
+        r = remote_status(s)
+        check("remote service", r.get("service") == "active" and r.get("listen", "").endswith(f":{s['port']}"),
+              f"{r.get('service')}, listening {r.get('listen')}, restarts {r.get('restarts')}")
+        check("BBR on carrier sockets", r.get("tcp_congestion_control") == "bbr" and int(r.get("carriers_bbr") or 0) > 0,
+              f"{r.get('carriers_bbr')}/{r.get('carriers')} carriers use bbr; default {r.get('tcp_congestion_control')}")
+        check("server.env is root 0600", r.get("env_file") == "600 root:root", r.get("env_file", "?"))
+    except Fail as e:
+        check("remote checks over SSH", False, str(e))
+    failed = results.count(False)
+    print(f"\n{len(results) - failed}/{len(results)} checks passed")
+    if failed:
+        raise Fail(f"{failed} check(s) failed")
+
+
+# --------------------------------------------------------------------------- benchmarks
+
+def bench_once(mode: str, url: str, s: dict, iface: Optional[str], timeout: int) -> dict:
+    fmt = "%{http_code} %{time_starttransfer} %{time_total} %{size_download}"
+    cmd = ["curl", "-sS", "-L", "-o", "/dev/null", "-w", fmt, "--max-time", str(timeout)]
+    if mode == "direct":
+        cmd += ["--noproxy", "*"] + (["--interface", iface] if iface else []) + [url]
+    elif mode == "socks5":
+        cmd += ["--proxy", f"socks5h://127.0.0.1:{s['socks_port']}", url]
+    elif mode == "connect":
+        cmd += ["--proxy", f"http://127.0.0.1:{s['http_port']}", url]
+    else:
+        cmd += ["--noproxy", "*", f"http://127.0.0.1:{s['fast_port']}/{url}"]
+    t0 = time.monotonic()
+    cp = subprocess.run(cmd, capture_output=True, text=True)
+    wall = time.monotonic() - t0
+    parts = cp.stdout.split()
+    if cp.returncode != 0 or len(parts) != 4 or not parts[0].isdigit() or not 200 <= int(parts[0]) < 400:
+        return {"ok": False, "error": f"curl {cp.returncode} http {parts[0] if parts else '-'}", "total": wall}
+    return {"ok": True, "code": int(parts[0]), "ttfb": float(parts[1]), "total": float(parts[2]), "bytes": int(float(parts[3]))}
+
+
+def cmd_benchmark(a) -> None:
+    s = require_session()
+    if not client_pid():
+        raise Fail("the client is not running; './satmuxctl client start' first")
+    if a.upstream:
+        ensure_upstream(s["satmux_ref"])
+        run_cp = subprocess.run([str(VENDOR_DIR / "bin" / "satmux-bench")])
+        if run_cp.returncode:
+            warn(f"upstream satmux-bench exited {run_cp.returncode}")
+        return
+    iface = s.get("bind_interface")
+    modes = ["direct", "socks5", "connect", "ground"]
+    rows = []
+    print(f"Benchmark: {len(BENCH_TARGETS)} targets x {len(modes)} modes x {a.repeat} rounds, sequential. "
+          f"direct = curl through {iface or 'the default route'} (system DNS).", flush=True)
+    for rnd in range(a.repeat):
+        for label, url in BENCH_TARGETS:
+            for mode in modes:
+                r = bench_once(mode, url, s, iface, a.timeout)
+                r.update(mode=mode, target=label, round=rnd + 1)
+                rows.append(r)
+                state = f"{r['total']:6.2f}s ttfb {r['ttfb']:5.2f}s {r['bytes'] / 1024:7.0f} KB" if r["ok"] else r["error"]
+                print(f"  round {rnd + 1} {label:<17} {mode:<8} {state}", flush=True)
+    print(f"\n  {'mode':<9}{'ok':>7}{'median TTFB':>13}{'median total':>14}{'2 MB Mbps':>11}")
+    summary = {}
+    for mode in modes:
+        mr = [r for r in rows if r["mode"] == mode]
+        ok = [r for r in mr if r["ok"]]
+        dl = [r["bytes"] * 8 / r["total"] / 1e6 for r in ok if r["target"] == "2 MB download" and r["total"] > 0]
+        summary[mode] = {
+            "success": f"{len(ok)}/{len(mr)}",
+            "median_ttfb_s": round(statistics.median([r["ttfb"] for r in ok]), 3) if ok else None,
+            "median_total_s": round(statistics.median([r["total"] for r in ok]), 3) if ok else None,
+            "download_mbps": round(statistics.median(dl), 2) if dl else None,
+        }
+        m = summary[mode]
+        print(f"  {mode:<9}{m['success']:>7}{m['median_ttfb_s'] or '-':>13}{m['median_total_s'] or '-':>14}"
+              f"{m['download_mbps'] or '-':>11}")
+    RESULTS_DIR.mkdir(exist_ok=True)
+    out = RESULTS_DIR / f"bench-{utcnow():%Y%m%dT%H%M%SZ}.json"
+    out.write_text(json.dumps({"session": s["name"], "region": s["region"], "relay": s["public_ip"],
+                               "direct_interface": iface, "summary": summary, "rows": rows}, indent=2))
+    print(f"\nSaved {out.relative_to(ROOT)}")
+
+
+def cmd_benchmark_regions(a) -> None:
+    cfg = load_json("regions.json")
+    try:
+        usable = set(lightsail_region_names()) - disabled_regions()
+    except (AwsError, Fail) as e:
+        warn(f"could not list Lightsail Regions ({e}); probing every Region in config/regions.json")
+        usable = set(cfg["regions"])
+    iface = resolve_bind_interface(a.bind_interface)
+    if a.regions:
+        probes = probe_regions(a.regions, iface, a.rounds)
+        print_probe_table(probes, cfg)
+        return
+    region, reason, _ = auto_select(cfg, usable, iface, True, a.rounds, a.margin, a.candidates)
+    print(f"Choice: {region} ({reason})")
+
+
+# --------------------------------------------------------------------------- other commands
+
+def cmd_client(a) -> None:
+    if a.action == "stop":
+        s = load_session()
+        if s and s.get("system_proxy"):
+            warn("the macOS system proxy is ON and now points at a stopped client; './satmuxctl proxy off' to undo")
+        if not stop_client():
+            info("the client was not running")
+        return
+    s = require_session()
+    if a.action == "status":
+        pid = client_pid()
+        print(f"client: {'running, pid ' + str(pid) if pid else 'not running'}; carriers {client_carriers() or '?'}")
+        print(tail_text(sp("client.log"), 5))
+        return
+    if a.action == "restart":
+        stop_client()
+    if a.bind_interface:
+        s["bind_interface"] = resolve_bind_interface(a.bind_interface)
+        save_session(s)
+    start_client(s, read_psk())
+
+
+def cmd_proxy(a) -> None:
+    s = require_session()
+    if a.action == "status":
+        print(run([VENDOR_DIR / "bin" / "satmux-macos", "status"], check=False).stdout)
+        return
+    if a.action == "on" and not client_pid():
+        raise Fail("the client is not running; the system proxy would break networking")
+    macos_proxy(a.action == "on", s)
+
+
+def cmd_env(a) -> None:
+    print(env_exports(require_session()))
+
+
+def cmd_refresh_firewall(a) -> None:
+    s = require_session()
+    validate_aws()
+    v = json.loads(sp("tfvars.json").read_text())
+    v["ssh_allowed_cidrs"] = check_cidrs(a.ssh_cidr) if a.ssh_cidr else detect_ssh_cidrs(
+        resolve_bind_interface("auto") or s.get("bind_interface"))
+    if a.allowed_cidr:
+        v["allowed_cidrs"] = check_cidrs(a.allowed_cidr)
+    write_private(sp("tfvars.json"), json.dumps(v, indent=2) + "\n")
+    tf_init()
+    tf_apply()
+    s["ssh_cidrs"], s["allowed_cidrs"] = v["ssh_allowed_cidrs"], v["allowed_cidrs"]
+    save_session(s)
+    info(f"SSH allowed from {', '.join(v['ssh_allowed_cidrs'])}; satmux port from {', '.join(v['allowed_cidrs'])}")
+
+
+def cmd_ssh(a) -> None:
+    s = require_session()
+    os.execvp("ssh", [*ssh_base(s, batch=False), *a.command])
+
+
+def cmd_resolve(a) -> None:
+    cfg = load_json("regions.json")
+    try:
+        r = resolve_location(a.location, cfg)
+    except LookupError as e:
+        raise Fail(str(e))
+    city = cfg["regions"].get(r.region, {}).get("city", "?")
+    print(f"{a.location} -> {r.region} ({city}): {r.reason}")
+
+
+def cmd_cleanup(a) -> None:
+    validate_aws()
+    s = load_session()
+    current = s["name"] if s else None
+    try:
+        regions = sorted(set(lightsail_region_names()) - disabled_regions())
+    except AwsError as e:
+        raise Fail(f"could not list Lightsail Regions: {e}")
+
+    def scan(region: str) -> list:
+        rows = []
+        try:
+            for inst in aws(["lightsail", "get-instances"], region=region).get("instances", []):
+                tags = {t["key"]: t.get("value") for t in inst.get("tags", [])}
+                if tags.get("Project") == PROJECT or inst["name"].startswith("satmux-"):
+                    rows.append(["instance", region, inst["name"], inst["state"]["name"], tags.get("ExpiresAt", "")])
+            for kp in aws(["lightsail", "get-key-pairs"], region=region).get("keyPairs", []):
+                if kp["name"].startswith("satmux-"):
+                    rows.append(["key-pair", region, kp["name"], "", ""])
+            for sch in aws(["scheduler", "list-schedules", "--name-prefix", "satmux-"], region=region).get("Schedules", []):
+                rows.append(["schedule", region, sch["Name"], sch.get("State", ""), ""])
+        except AwsError as e:
+            rows.append(["error", region, str(e)[-100:], "", ""])
+        return rows
+
+    info(f"scanning {len(regions)} Lightsail Regions for satmux resources")
+    found = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        for rows in ex.map(scan, regions):
+            found += rows
+    for role in aws(["iam", "list-roles"]).get("Roles", []):
+        if role["RoleName"].startswith("satmux-") and role["RoleName"].endswith("-ttl"):
+            found.append(["iam-role", "global", role["RoleName"], "", ""])
+    if not found:
+        print("No satmux resources found.")
+        return
+    orphans = []
+    for kind, region, name, state, expires in found:
+        mine = bool(current) and name.startswith(current)
+        if kind != "error" and not mine:
+            orphans.append((kind, region, name))
+        tag = "current session" if mine else ("ERROR" if kind == "error" else "ORPHAN")
+        print(f"  {kind:<9} {region:<15} {name:<36} {state:<10} {expires:<21} {tag}")
+    if not orphans:
+        print("Nothing to clean up.")
+        return
+    if not a.delete:
+        print(f"\n{len(orphans)} orphan(s). Run './satmuxctl cleanup --delete' to delete them.")
+        return
+    for kind, region, name in orphans:
+        try:
+            if kind == "instance":
+                aws(["lightsail", "delete-instance", "--instance-name", name, "--force-delete-add-ons"], region=region)
+            elif kind == "key-pair":
+                aws(["lightsail", "delete-key-pair", "--key-pair-name", name], region=region)
+            elif kind == "schedule":
+                aws(["scheduler", "delete-schedule", "--name", name], region=region)
+            elif kind == "iam-role":
+                for pol in aws(["iam", "list-role-policies", "--role-name", name]).get("PolicyNames", []):
+                    aws(["iam", "delete-role-policy", "--role-name", name, "--policy-name", pol])
+                aws(["iam", "delete-role", "--role-name", name])
+            print(f"  deleted {kind} {name} ({region})")
+        except AwsError as e:
+            warn(f"could not delete {kind} {name}: {e}")
+
+
+# --------------------------------------------------------------------------- CLI
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="satmuxctl", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--profile", help="AWS profile (sets AWS_PROFILE for aws and terraform)")
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    up = sub.add_parser("up", help="provision a relay and start the local client (or resume a session)")
+    where = up.add_mutually_exclusive_group()
+    where.add_argument("--region", help="explicit AWS Region (overrides detection)")
+    where.add_argument("--country", help="country code or name, geographic name, or AWS Region ID")
+    up.add_argument("--bundle", help=f"Lightsail bundle (default {DEFAULT_BUNDLE}; mapped to the regional ID)")
+    up.add_argument("--blueprint", help="Lightsail blueprint (default: newest active Ubuntu LTS)")
+    up.add_argument("--ttl", default=DEFAULT_TTL, help="session length, for example 16h or 90m (default 24h)")
+    up.add_argument("--port", type=int, default=DEFAULT_PORT, help="satmux port (default 8444)")
+    up.add_argument("--carriers", type=int, default=DEFAULT_CARRIERS, help="carrier connections (default 12)")
+    up.add_argument("--ref", default=DEFAULT_REF, help="pinned upstream commit (40-character SHA)")
+    up.add_argument("--allowed-cidr", action="append", help="IPv4 CIDR for the satmux port (repeat; default 0.0.0.0/0)")
+    up.add_argument("--ssh-cidr", action="append", help="IPv4 CIDR for SSH (repeat; default: your detected IPs /32)")
+    up.add_argument("--system-proxy", action="store_true", help="also run upstream 'satmux-macos on' (changes macOS settings)")
+    up.add_argument("--bind-interface", default="auto", help="auto (bypass a full-tunnel VPN), none, or a name like en0")
+    up.add_argument("--no-benchmark", action="store_true", help="auto Region: skip the latency benchmark")
+    up.add_argument("--rounds", type=int, default=6, help="auto Region: benchmark rounds (default 6)")
+    up.add_argument("--no-ttl-cleanup", action="store_true", help="do not create the cloud-side TTL schedule")
+    up.add_argument("--download-gb", type=float, default=25.0, help="expected download for the cost estimate")
+    up.add_argument("--socks-port", type=int, default=1080)
+    up.add_argument("--http-port", type=int, default=8080)
+    up.add_argument("--fast-port", type=int, default=8081)
+    up.set_defaults(func=cmd_up)
+
+    down = sub.add_parser("down", help="restore proxy settings, stop the client, destroy the relay")
+    down.add_argument("--keep-files", action="store_true", help="keep the session files after a successful destroy")
+    down.set_defaults(func=cmd_down)
+
+    st = sub.add_parser("status", help="show the session, client, cloud and remote state")
+    st.add_argument("--offline", action="store_true", help="local information only (no AWS or SSH calls)")
+    st.set_defaults(func=cmd_status)
+
+    lg = sub.add_parser("logs", help="relay logs (journald), first-boot log, or client log")
+    lg.add_argument("-n", "--lines", type=int, default=100)
+    lg.add_argument("-f", "--follow", action="store_true")
+    g = lg.add_mutually_exclusive_group()
+    g.add_argument("--bootstrap", action="store_true", help="show /var/log/satmux-bootstrap.log")
+    g.add_argument("--client", action="store_true", help="show the local client log")
+    lg.set_defaults(func=cmd_logs)
+
+    sub.add_parser("test", help="functional checks: proxies, auth, SSRF guard, BBR").set_defaults(func=cmd_test)
+
+    bm = sub.add_parser("benchmark", help="compare direct, SOCKS5, HTTP CONNECT and ground fetch")
+    bm.add_argument("--repeat", type=int, default=2)
+    bm.add_argument("--timeout", type=int, default=45)
+    bm.add_argument("--upstream", action="store_true", help="run upstream bin/satmux-bench instead")
+    bm.set_defaults(func=cmd_benchmark)
+
+    br = sub.add_parser("benchmark-regions", help="detect the egress and rank candidate Regions (no provisioning)")
+    br.add_argument("--rounds", type=int, default=8)
+    br.add_argument("--candidates", type=int, default=4, help="number of nearest Regions to probe")
+    br.add_argument("--margin", type=float, default=40.0, help="ms a Region must beat the geographic choice by")
+    br.add_argument("--bind-interface", default="auto")
+    br.add_argument("regions", nargs="*", help="probe only these Regions")
+    br.set_defaults(func=cmd_benchmark_regions)
+
+    cl = sub.add_parser("client", help="manage only the local client")
+    cl.add_argument("action", choices=["start", "stop", "restart", "status"])
+    cl.add_argument("--bind-interface", help="re-detect (auto), none, or an interface name")
+    cl.set_defaults(func=cmd_client)
+
+    px = sub.add_parser("proxy", help="macOS system proxy + git/gh integration (upstream satmux-macos)")
+    px.add_argument("action", choices=["on", "off", "status"])
+    px.set_defaults(func=cmd_proxy)
+
+    sub.add_parser("env", help="print per-app proxy exports").set_defaults(func=cmd_env)
+
+    rf = sub.add_parser("refresh-firewall", help="re-detect your public IP and update the SSH rule")
+    rf.add_argument("--ssh-cidr", action="append")
+    rf.add_argument("--allowed-cidr", action="append")
+    rf.set_defaults(func=cmd_refresh_firewall)
+
+    cu = sub.add_parser("cleanup", help="find satmux resources in all Regions that no session owns")
+    cu.add_argument("--delete", action="store_true", help="delete the orphans (outside Terraform)")
+    cu.set_defaults(func=cmd_cleanup)
+
+    sh = sub.add_parser("ssh", help="SSH to the relay (host key verified)")
+    sh.add_argument("command", nargs=argparse.REMAINDER)
+    sh.set_defaults(func=cmd_ssh)
+
+    rs = sub.add_parser("resolve", help="show the Region for a location (offline)")
+    rs.add_argument("location")
+    rs.set_defaults(func=cmd_resolve)
+    return p
+
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv)
+    if a.profile:
+        os.environ["AWS_PROFILE"] = a.profile
+    try:
+        if a.cmd in LOCKED_COMMANDS:
+            _lock_fd = acquire_lock(a.cmd)  # noqa: F841 - held until this process exits
+        a.func(a)
+    except Fail as e:
+        print(f"satmuxctl: error: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nsatmuxctl: interrupted. Run './satmuxctl status' to see what is left.", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

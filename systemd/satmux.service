@@ -1,0 +1,55 @@
+[Unit]
+Description=satmux relay server
+Documentation=https://github.com/Th0rgal/satmux
+After=network-online.target
+Wants=network-online.target
+# The PSK arrives over SSH after first boot. Do not start before it exists.
+ConditionPathExists=/etc/satmux/server.env
+
+[Service]
+Type=simple
+User=satmux
+Group=satmux
+WorkingDirectory=/opt/satmux
+Environment=SATMUX_PORT=8444
+# settings.env (written by bootstrap.sh) sets SATMUX_PORT. server.env (written over SSH,
+# root 0600) sets SATMUX_PSK. systemd reads both before it drops privileges.
+EnvironmentFile=-/etc/satmux/settings.env
+EnvironmentFile=/etc/satmux/server.env
+ExecStart=/usr/bin/python3 -I /opt/satmux/satmux.py server --host 0.0.0.0 --port ${SATMUX_PORT}
+Restart=on-failure
+RestartSec=3
+# Logs go to journald (stdout/stderr).
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+# satmux opens any host:port that an authenticated stream asks for. Block the instance
+# metadata service and local services on the relay. Keep the systemd-resolved stub for DNS.
+IPAddressAllow=127.0.0.53/32
+IPAddressDeny=127.0.0.0/8 ::1/128 169.254.0.0/16 fd00:ec2::/32
+
+# A 512 MB instance: restart satmux before memory pressure can lock out SSH.
+MemoryMax=384M
+TasksMax=256
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

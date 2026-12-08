@@ -1,0 +1,33 @@
+{
+  "_doc": [
+    "Lightsail instance data transfer OUT price above the plan allowance, in USD per GB.",
+    "Inbound transfer above the allowance is free, but inbound bytes still use up the allowance.",
+    "The allowance is pooled per bundle ID per Region per month, and deleting and recreating an",
+    "instance does not reset it. The AWS pages do not say whether a partial month gets a prorated",
+    "allowance, so satmuxctl shows a best case (full allowance) and a worst case (prorated by hours).",
+    "Sources (checked 2026-12-03): https://aws.amazon.com/lightsail/faq/ and",
+    "https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-faq-data-transfer-allowance.html"
+  ],
+  "checked": "2026-12-03",
+  "hours_per_month": 744,
+  "overage_usd_per_gb": {
+    "us-east-1": 0.09,
+    "us-east-2": 0.09,
+    "us-west-2": 0.09,
+    "ca-central-1": 0.09,
+    "eu-central-1": 0.09,
+    "eu-west-1": 0.09,
+    "eu-west-2": 0.09,
+    "eu-west-3": 0.09,
+    "eu-north-1": 0.09,
+    "ap-south-1": 0.13,
+    "ap-southeast-1": 0.12,
+    "ap-southeast-2": 0.17,
+    "ap-southeast-3": 0.132,
+    "ap-southeast-5": 0.108,
+    "ap-northeast-1": 0.14,
+    "ap-northeast-2": 0.13,
+    "ap-east-1": 0.09,
+    "sa-east-1": 0.15
+  }
+}

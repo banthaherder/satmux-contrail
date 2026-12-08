@@ -1,0 +1,20 @@
+# Session state: Terraform state, PSK, SSH keys, known_hosts, client PID/logs.
+.state/
+# Upstream satmux checkout (cloned at the pinned commit by satmuxctl).
+vendor/
+# Benchmark output.
+results/
+# Terraform working files. The provider lock file is committed.
+terraform/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+crash.log
+# Secrets, just in case.
+*.psk
+*.pem
+id_ed25519*
+__pycache__/
+*.py[cod]
+.DS_Store
